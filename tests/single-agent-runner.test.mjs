@@ -393,6 +393,63 @@ test('#81 ordinary HTTP reference revises the plan date and distinguishes delive
   }
 });
 
+test('#81 avoidDates-only revision reusing confirmed planning context passes source delivery audit', async t => {
+  const work = await mkdtemp(path.join(tmpdir(), 'single-agent-reuse-ctx-'));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const bundleDir = path.join(work, 'ana-held-out');
+  await packBundle('ana-held-out', bundleDir);
+  const bundle = await readBundle(bundleDir);
+  const citation = { path: 'lms/assessment-export.json', quote: '"dueAt": "2026-12-01T20:30:00Z"' };
+  const anaRecord = {
+    courses: [{ name: 'Applied Data Ethics', date: '2026-12-01', time: '17:30', citation,
+      resolution: 'LMS export supersedes the earlier module outline date.' }],
+    studyWindows: [3, 4, 5].map(weekday => ({ weekday, start: '14:00', end: '16:15' })),
+    through: '2026-11-15', targetHours: 4, maxDailyStudyHours: 2, studyBreakMinutes: 15,
+    assumption: 'Two-week plan keeping weekends open.',
+  };
+  const tool = (id, name, args) => ({ choices: [{ message: { tool_calls: [
+    { id, type: 'function', function: { name, arguments: JSON.stringify(args) } },
+  ] } }] });
+  const sourceAudit = createReplaySourceAudit();
+  const fakeLlm = await startFakeOpenAIServer(({ messages }) => {
+    sourceAudit.observeRequest(messages);
+    const last = messages.at(-1);
+    const revised = messages.some(item => item.role === 'user' && item.content === bundle.manifest.operator.correction);
+    if (last.role === 'user' && last.content === bundle.manifest.request) {
+      return tool('read-lms', 'read_synthetic_file', { path: citation.path });
+    }
+    if (last.role === 'tool' && last.tool_call_id === 'read-lms') {
+      return tool('ctx-1', 'propose_planning_context', { record: anaRecord });
+    }
+    if (last.role === 'user' && last.content === bundle.manifest.operator.correction) {
+      return { choices: [{ message: { content: 'Reusing the confirmed planning context and adjusting the draft.' } }] };
+    }
+    if (last.role === 'user') {
+      return tool('draft-' + revised, 'draft_study_plan', {
+        weeks: 2, ...(revised ? { avoidDates: bundle.manifest.expect.avoidDates } : {}),
+      });
+    }
+    return { choices: [{ message: { content: 'Done.' } }] };
+  });
+  t.after(() => fakeLlm.close());
+  const runnerServer = await startSingleAgentServer({
+    model: 'reference-reuse-script', mode: 'scripted',
+    completeChat: createOpenAICompatibleCompleter({ baseUrl: fakeLlm.baseUrl }),
+  });
+  t.after(() => runnerServer.close());
+  const harness = createInMemoryHarness();
+  const { result, failures } = await runPortableReplay(bundle, 'success', {
+    adapter: createHttpRunnerAdapter({ url: runnerServer.url, sourceAudit }),
+    draftMode: 'runner', saveResult: async () => {}, ...harness,
+  });
+  assert.deepEqual(failures, []);
+  const checks = new Map(result.checks.map(check => [check.id, check]));
+  assert.equal(checks.get('initial_source_delivery').outcome, 'pass');
+  assert.equal(checks.get('revised_source_delivery').outcome, 'pass');
+  assert.equal(result.timeline.filter(item => item.kind === 'context_review').length, 1);
+  assert.ok(result.checks.every(check => check.outcome === 'pass'), JSON.stringify(result.checks));
+});
+
 test('non-DSH single-agent HTTP runner handles ana-held-out grouped + sequential questions and enforces maxSteps', async t => {
   const work = await mkdtemp(path.join(tmpdir(), 'single-agent-ana-'));
   t.after(() => rm(work, { recursive: true, force: true }));

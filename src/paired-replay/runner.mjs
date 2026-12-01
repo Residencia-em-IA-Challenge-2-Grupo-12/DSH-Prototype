@@ -388,7 +388,7 @@ export async function runPortableReplay(bundle, scenario, {
       const confirmed = statusBefore.state.planningContext?.confirmed;
       if (client.sourceDelivery) {
         result.checks.push({ id: previous ? 'revised_source_delivery' : 'initial_source_delivery',
-          ...client.sourceDelivery(pending?.id) });
+          ...client.sourceDelivery(pending?.id ?? (previous ? confirmed?.id : undefined)) });
       }
       if (pending) {
         await api.confirmContext(runId, pending.id);

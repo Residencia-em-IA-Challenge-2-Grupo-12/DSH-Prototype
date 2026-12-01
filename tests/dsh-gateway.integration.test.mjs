@@ -140,7 +140,7 @@ test('the application session wrapper can use the DSH gateway route without prov
 });
 
 test('a missing broker prevents a DSH model request',{timeout:30000},async()=>{
-  const directory=await makeSocketTempDirectory('study-missing-broker-');let budget,server,session,calls=0;
+  const directory=await makeSocketTempDirectory('study-missing-broker-','ipc/missing.sock');let budget,server,session,calls=0;
   const previous=process.env.STUDY_ATLAS_RUNTIME_DIR;
   try {
     process.env.STUDY_ATLAS_RUNTIME_DIR=directory;
