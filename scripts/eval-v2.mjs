@@ -39,6 +39,7 @@ const configSchema = z.strictObject({
   policies: z.record(name, policy).optional(),
   operatorProviderPin: name.optional(), operatorCacheDir: name.optional(),
   budgetDirectory: name.optional(), budgetUsd: z.number().positive().max(5).default(5),
+  planningAudit: z.literal(true).optional(),
 });
 
 const reject = (code, message) => { throw Object.assign(new Error(message), { code }); };
@@ -133,9 +134,9 @@ function composeCommand({ project, env }) {
   });
 }
 
-async function executeHostSweep({ config, bundles, repoPath, project, decision, exploratory = false }) {
+async function executeHostSweep({ config, bundles, repoPath, project, decision, exploratory = false, targetedReplay = false }) {
   if (!/^[a-z0-9][a-z0-9_-]*$/.test(project)) reject('compose_project_invalid', 'Expected a Compose project name');
-  const prepared = await prepareMatrix({ ...config, bundles, repoPath, peerRepoPath: config.peerRepoRoot });
+  const prepared = await prepareMatrix({ ...config, bundles, repoPath, peerRepoPath: config.peerRepoRoot, targetedReplay });
   if (!prepared.scan.clean) return { scan: prepared.scan, runs: [], blindedPackets: [], evaluatorJoinMap: {} };
   const sealedRoot = await realpath(process.env.STUDY_SEALED_EVAL_DIR);
   const bundleDirs = await Promise.all(config.bundleDirs.map(async directory => {
@@ -155,6 +156,7 @@ async function executeHostSweep({ config, bundles, repoPath, project, decision, 
     STUDY_EVAL_GATEWAY_BASE_URL: EVAL_EVALUATOR_ORIGIN + routePathPrefix(frozen.route),
   };
   const compose = composeCommand({ project, env });
+  const keepPartialResults = targetedReplay || config.planningAudit;
   const runnerHealthScript = `
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {
@@ -167,14 +169,27 @@ async function executeHostSweep({ config, bundles, repoPath, project, decision, 
     process.exit(1);
   `;
   let sweepError;
+  let sweepFailure;
+  const outputs = [];
   try {
     await compose(['up', '-d', '--build', 'evaluator', 'runner']);
     await compose(['exec', '-T', 'evaluator', 'node', '--input-type=module', '-e', runnerHealthScript]);
     const { startComposeCalendarpitRun } = await import('../src/foundation/calendarpit-runner.mjs');
     const redirectUri = 'http://127.0.0.1:4175/callback';
     const evaluatorConfig = { ...config, bundleDirs, repoPath: '/repo' };
-    const outputs = await runComposeSweep({
+    await runComposeSweep({
       cells: prepared.cells, project, redirectUri,
+      onFailure: failure => { sweepFailure ??= failure; },
+      onResult: result => {
+        outputs.push(result);
+        const { run } = result;
+        if (keepPartialResults && (run.status !== 'completed' || !Number.isFinite(run.spendUsd) ||
+            !run.gates?.contamination?.passed || !run.gates?.budget_compliance?.passed ||
+            (config.planningAudit && run.planningAudit?.version !== 2))) {
+          sweepFailure = { index: outputs.length - 1, phase: 'cell_verification' };
+          reject('replay_cell_incomplete', 'A replay cell requires operator investigation');
+        }
+      },
       startCalendar: options => startComposeCalendarpitRun({ ...options, runDocker: async (...args) => {
         if (args[0] === 'compose') {
           const commandIndex = args.indexOf('run', 7);
@@ -185,24 +200,38 @@ async function executeHostSweep({ config, bundles, repoPath, project, decision, 
           (error, stdout) => error ? reject(new Error('Calendarpit lifecycle command failed')) : done(stdout.trim())));
       } }),
       async executeCell({ cell, index, run }) {
-        const envelope = { config: evaluatorConfig, decision, exploratory, run, redirectUri, expectedPreload: prepared.hashes.get(cell.bundle.caseId) };
+        const envelope = { config: evaluatorConfig, decision, exploratory, targetedReplay, run, redirectUri,
+          expectedPreload: prepared.hashes.get(cell.bundle.caseId) };
         const output = await compose(['exec', '-T', 'evaluator', 'node', 'scripts/eval-v2.mjs', '--config', '-', '--cell', String(index)],
           JSON.stringify(envelope));
         return JSON.parse(output);
       },
     });
-    return { scan: prepared.scan, runs: outputs.map(item => item.run), blindedPackets: outputs.flatMap(item => item.blindedPackets),
-      evaluatorJoinMap: Object.assign({}, ...outputs.map(item => item.evaluatorJoinMap)) };
   } catch (error) {
     sweepError = error;
-    throw error;
+    if (!keepPartialResults) throw error;
+    sweepFailure ??= { index: null, phase: 'compose_startup' };
   } finally {
     try {
       await compose(['down', '--remove-orphans']);
     } catch (downError) {
-      if (!sweepError) throw downError;
+      if (!sweepError) {
+        if (!keepPartialResults) throw downError;
+        sweepFailure = { index: null, phase: 'compose_shutdown' };
+      }
     }
   }
+  const runs = outputs.map(item => item.run);
+  for (let index = runs.length; sweepFailure && index < prepared.cells.length; index++) {
+    const { bundle, arm, repeat, pin } = prepared.cells[index];
+    const failed = index === sweepFailure.index;
+    runs.push({ caseId: bundle.caseId, archetype: bundle.archetype, split: bundle.split, arm, repeat,
+      model: pin.model, provider: pin.provider, status: failed ? 'infrastructure_error' : 'not_run',
+      passed: false, eligible: false, outcome: null, spendUsd: null, grades: {}, gates: {},
+      failure: { code: failed ? sweepFailure.phase : 'sweep_stopped' } });
+  }
+  return { scan: prepared.scan, runs, blindedPackets: outputs.flatMap(item => item.blindedPackets),
+    evaluatorJoinMap: Object.assign({}, ...outputs.map(item => item.evaluatorJoinMap)), ...(sweepFailure ? { sweepFailure } : {}) };
 }
 
 async function executeCell({ config, cell, envelope, budget }) {
@@ -227,7 +256,7 @@ async function executeCell({ config, cell, envelope, budget }) {
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, 'matrix-only': { type: 'boolean' },
     'stage1-decision': { type: 'string' }, 'exploratory-model': { type: 'boolean' }, 'host-compose': { type: 'string' },
-    cell: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
+    'targeted-replay': { type: 'boolean' }, cell: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
   if (values.help) {
     process.stdout.write(`Usage: node scripts/eval-v2.mjs --config FILE [--matrix-only]
        node scripts/eval-v2.mjs --config FILE --host-compose PROJECT --stage1-decision FILE
@@ -235,21 +264,25 @@ async function main() {
 Dev execution takes five pinned models, two cases, and a preselected tieBreakerCase directory.
 Save the dev output for --stage1-decision. Sealed requires one verified finalist,
 five external bundleDirs, transport compose-eval, and peerRepoRoot for history scanning.
+A config with planningAudit: true selects a separate sealed three-case C3 matrix (six cells) and adds evaluator-only observations.
 Set STUDY_SEALED_EVAL_DIR to the host directory containing the bundles.
 Compose execution uses a dedicated project and evaluator /tmp paths for budget and cache.
 The host starts and retires one Calendarpit per cell. --cell is the internal evaluator entrypoint.
 --matrix-only prints the base schedule without starting a gateway or contacting a model.
+--targeted-replay selects only the lookup and infeasibility archetypes in a sealed sweep (12 cells, one model per sweep).
 `);
     return;
   }
   if (!values.config) throw new Error('Pass --config FILE or --help');
   const single = values.cell !== undefined;
-  if (single && (values.config !== '-' || values['host-compose'] || values['matrix-only'])) {
+  if (single && (values.config !== '-' || values['host-compose'] || values['matrix-only'] || values['targeted-replay'])) {
     reject('cell_handoff_invalid', 'The evaluator cell accepts a host envelope on stdin');
   }
   const envelope = single ? await readCellInput() : null;
   const config = configSchema.parse(envelope?.config ?? JSON.parse(await readInput(values.config)));
   const host = values['host-compose'];
+  const targetedReplay = Boolean(envelope?.targetedReplay ?? values['targeted-replay']);
+  if (targetedReplay && config.stage !== 'sealed') reject('compose_stage_invalid', 'Targeted replay requires sealed execution');
   if (!values['matrix-only']) validateExecution(config);
   if (host && config.stage !== 'sealed') reject('compose_stage_invalid', 'The Compose sweep is for sealed execution');
   if (!values['matrix-only'] && config.stage === 'sealed' && !single && !host) {
@@ -268,17 +301,21 @@ The host starts and retires one Calendarpit per cell. --cell is the internal eva
   const bundles = await Promise.all(config.bundleDirs
     ? config.bundleDirs.map(directory => loadCaseBundle(directory, { split: config.stage, repoRoot: repoPath }))
     : ['bruno', 'ana-held-out'].map(caseId => buildDevCaseBundle(caseId, { repoRoot: repoPath })));
-  const cells = buildMatrix({ ...config, bundles });
+  const cells = buildMatrix({ ...config, bundles, targetedReplay });
   if (values['matrix-only']) {
-    console.log(JSON.stringify(cells.map(({ bundle, ...cell }) => ({ ...cell, caseId: bundle.caseId })), null, 2));
+    console.log(JSON.stringify(cells.map(({ bundle, ...cell }) => ({ ...cell,
+      ...(targetedReplay || config.planningAudit ? { archetype: bundle.archetype } : { caseId: bundle.caseId }),
+    })), null, 2));
     return;
   }
   if (host) {
     const output = await executeHostSweep({ config, bundles, repoPath, project: host,
-      decision: decision?.stage1Decision ?? decision ?? null, exploratory });
+      decision: decision?.stage1Decision ?? decision ?? null, exploratory, targetedReplay });
     console.log(JSON.stringify({ ...(exploratory ? { exploratory: true } : {}), ...output,
-      report: buildReport({ stage: 'sealed', runs: output.runs }) }, null, 2));
-    if (!output.scan.clean) process.exitCode = 1;
+      ...(config.planningAudit ? { planningAudit: true } : {}),
+      ...(targetedReplay ? { targetedReplay: true } : { report: buildReport({ stage: 'sealed', runs: output.runs }) }),
+    }, null, 2));
+    if (!output.scan.clean || output.sweepFailure) process.exitCode = 1;
     return;
   }
   if (single && (config.stage !== 'sealed' || !/^\d+$/.test(values.cell) || !cells[Number(values.cell)] ||

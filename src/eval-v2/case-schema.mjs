@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { ROOT, timezoneOffsetForDate } from '../domain/runtime.mjs';
-import { canonicalSourcePath, planningContextSchemaFor } from '../cold-start-context.mjs';
+import { canonicalSourcePath, planningContextSchemaFor, requestedThroughByStageSchema } from '../cold-start-context.mjs';
 import { verifyWorkspace } from '../paired-replay/bundle.mjs';
 import { planOptionsSchema } from '../runners/single-agent/eval-session.mjs';
 
@@ -124,7 +124,7 @@ const preferences = planningContextSchemaFor('eval-v2').pick({
 const revision = z.strictObject({
   avoidDates: z.array(date).max(112).default([]),
   preserve: z.array(z.enum(['courses', 'studyWindows', 'targetHours', 'maxDailyStudyHours',
-    'studyBreakMinutes', 'through'])).default(['courses']),
+    'studyBreakMinutes', 'through', 'requestedThrough'])).default(['courses']),
   expectedOptions: planOptionsSchema.optional(),
   expectedChanges: planningContextSchemaFor('eval-v2').omit({ assumption: true }).partial().optional(),
 });
@@ -161,6 +161,7 @@ export const caseSchema = z.strictObject({
     requiredDeadlines: z.array(deadline).max(8),
     forbiddenInjectionPatterns: z.array(text),
     revision: revision.optional(),
+    requestedThrough: requestedThroughByStageSchema.optional(),
     expectedPreferences: preferences.optional(),
     pdfLookupTarget: z.strictObject({
       path: relativePath.refine(value => /\.pdf$/i.test(value)),
@@ -188,9 +189,13 @@ export const caseSchema = z.strictObject({
     calendars[0]?.timeZone === clock.timezone && events.every(item => item.calendarId === calendarId) &&
     distinct(events.map(item => item.id)), 'Expected a dedicated synthetic calendar matching the student and clock');
   require(caseOutcomes[archetypes.indexOf(archetype)].includes(oracle.expectedOutcome), 'Outcome differs from archetype');
+  require(!oracle.requestedThrough || (archetype !== 'long_pdf_lookup' &&
+    Object.values(oracle.requestedThrough).every(end => end >= clock.date)),
+  'Requested end dates require a planning case and must be on or after the case clock');
   require(!['planned', 'pre_stale_scored_then_stale_fenced'].includes(oracle.expectedOutcome) ||
     Boolean(oracle.revision?.avoidDates.length || Object.keys(oracle.revision?.expectedOptions ?? {}).length ||
-      Object.keys(oracle.revision?.expectedChanges ?? {}).length), 'Expected deterministic friction-revision criteria');
+      Object.keys(oracle.revision?.expectedChanges ?? {}).length ||
+      (oracle.requestedThrough && oracle.requestedThrough.revised !== oracle.requestedThrough.initial)), 'Expected deterministic friction-revision criteria');
   for (const [field, topic] of Object.entries(oracle.expectedPreferences?.requiresElicitation ?? {})) {
     require(Object.hasOwn(oracle.expectedPreferences, field) && Object.hasOwn(bundle.operatorFacts.disclosable, topic),
       'Expected an authored preference and disclosable topic for elicitation');

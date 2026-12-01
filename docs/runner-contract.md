@@ -78,3 +78,24 @@ For each run, the Foundation starts an ephemeral loopback bridge at `toolBridge.
      ```
   2. **StudyBuddy FastAPI `/replay` adapter (`#47`):** implements the same 6 endpoints above in Python FastAPI and connects via `--runner-url`.
 
+
+## Reference workflow and failure attribution
+
+Run the reference with the regular single-agent HTTP runner, scripted model completions and a synthetic calendar. The case reads an authoritative deadline, plans through a requested date, revises the date, and separately decides whether approval can proceed. One fixture exercises correct approval, a dropped source response, a stale calendar and a missing requested end date.
+
+```sh
+node_modules/.bin/node --test --import ./tests/isolate-runtime.mjs \
+  --test-name-pattern='#81 ordinary HTTP reference' tests/single-agent-runner.test.mjs
+```
+
+Set `CALENDARPIT_LIVE_TEST=1` to use disposable Docker Calendarpit instead of the in-memory calendar. Set `STUDY_REFERENCE_EVIDENCE_DIR` to an existing empty directory to retain the four JSON results. The model completions stay scripted in both modes.
+
+In both planning context profiles, `through` is the expiry date for availability and preferences. Optional `requestedThrough` is the separate inclusive end date the student asked to plan through. When it is present, preview and draft derive their scope from that date. An earlier availability end, the earliest assessment's week, or the 16-week planner limit may shorten the effective horizon. Use `plan.horizon` to explain any limit and `plan.outlook` to explain weekly shortfalls. Older records still use the week-count input. A supplied week count must be a whole number from 1 to 16 even when the planner derives the horizon from the date.
+
+A feasible replay fixture can author `expect.requestedThrough` with separate initial and revised dates. The replay verifies both reviewed dates and checks coverage of both drafts before approval. This expectation stays with the evaluator.
+
+A replay adapter can use one `createReplaySourceAudit` per run. The bridge records what it served and the evaluator inspects the actual outbound model messages after serialization. The audit checks the request that produced each proposal. The result records the reviewed end date and distinguishes a dropped source from an unread source or an unobserved request. Failed or unobserved evidence checks withhold approval. This option works with the existing HTTP contract and keeps source contents at the request boundary.
+
+Eval v2 fixtures can author the same initial and revised dates under `oracle.requestedThrough`. Evaluator rows record field-level rejections in `rejectedPreferences` and preserve completed drafts and pre-stale checks if a later calendar operation fails. The opt-in `planningAudit: true` run configuration uses a separate six-cell C3 matrix to summarize coverage and source delivery. Use `--targeted-replay` for the 12 lookup and infeasibility cells.
+
+Lookup and capacity gates use the structured answer or shortfall, delivered source excerpts, and planner output. Descriptive review can still assess the wording of an answer. Compare pass rates within cohorts that use the same gate definitions.

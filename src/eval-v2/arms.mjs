@@ -21,7 +21,7 @@ const toolSchemas = {
   propose_planning_context: candidateSchema.pick({ record: true }),
 };
 
-export function createArmBridge(service, student, arm, { inspect, disclosedSources, meter } = {}) {
+export function createArmBridge(service, student, arm, { inspect, disclosedSources, meter, onRead } = {}) {
   if (!ARMS.includes(arm)) throw new Error('Unknown challenger');
   const allowed = EVAL_TOOL_METHODS.filter(method => arm === 'C3' || method === 'preview_plan' ||
     method === 'propose_planning_context' || (method === 'read_synthetic_file' && arm === 'C1'));
@@ -49,7 +49,7 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
         allowedMethods: () => [...allowedMethods],
         async call(method, { student: requestedStudent, ...input }) {
           if (!allowedMethods.includes(method) || requestedStudent !== student) throw new Error('Agent operation is not available');
-          meter?.bridge(method, input);
+          const lookup = meter?.bridge(method, input);
           inspect?.({ outputs: input });
           if (method === 'verify_source_citation') {
             invalidCitation = true;
@@ -64,6 +64,7 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
           if (method === 'read_synthetic_file' && arm === 'C1' && ++lookupAttempts > 1) {
             throw new Error('Only one bounded lookup is available');
           }
+          if (lookup) lookup.validation = 'bridge_arguments_rejected';
           const args = toolSchemas[method].parse(input);
           if (method === 'read_synthetic_file') {
             const { path, pageStart, pageEnd } = args;
@@ -77,6 +78,7 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
             ? previews.findLast(item => isDeepStrictEqual(item.record, args.record))
             : null;
           if (method === 'propose_planning_context' && !prior) throw new Error('Preview this candidate before proposing it');
+          if (lookup) lookup.validation = 'source_rejected';
           const result = await service.agent.call(method, { ...args, student });
           if (method === 'preview_plan') {
             const { record, ...options } = args;
@@ -97,7 +99,9 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
           }
           inspect?.({ outputs: result });
           if (method === 'read_synthetic_file') {
+            onRead?.(args, result);
             reads.push({ ...args, pages: Array.isArray(result?.pages) ? result.pages.map(item => item.page) : [] });
+            if (lookup) lookup.validation = 'disclosed';
           }
           return result;
         },
@@ -108,7 +112,7 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
 
 export async function startArmSession({
   arm, bundle, bridge, preload, model, completeChat, gateway, runnerUrl,
-  transport = 'loopback', schemaCompat = 'standard', fetchImpl = fetch, inspect, inspectCompletion, meter,
+  transport = 'loopback', schemaCompat = 'standard', fetchImpl = fetch, inspect, inspectCompletion, inspectRequest, meter,
 }) {
   const mode = EVAL_MODES[ARMS.indexOf(arm)];
   if (!mode) throw new Error('Unknown challenger');
@@ -130,7 +134,10 @@ export async function startArmSession({
       ...createEvalSession({
         ...common, completeChat: complete && (async request => {
           check(request.messages, request.tools);
-          if (completeChat) meter?.request(request);
+          if (completeChat) {
+            meter?.request(request);
+            inspectRequest?.(request);
+          }
           const response = await complete(request);
           if (completeChat) {
             meter?.response(response);

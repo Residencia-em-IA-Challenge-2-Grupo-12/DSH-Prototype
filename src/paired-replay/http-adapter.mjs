@@ -1,6 +1,8 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { z } from 'zod';
+import { validateSourceCitation } from '../cold-start-context.mjs';
+import { createSourceDeliveryVerifier } from '../foundation/source-delivery.mjs';
 import {
   assertTransport, EVAL_EVALUATOR_ORIGIN, EVAL_RUNNER_ORIGIN, syntheticHttpUrl, TOOL_BRIDGE_ROUTE,
 } from '../foundation/eval-transport.mjs';
@@ -68,6 +70,60 @@ function tokenMatches(actual, expected) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+async function supports(citation, sources) {
+  try {
+    await validateSourceCitation(citation, null, sources);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// One observer per reference run. Trusted bridge results and provider-bound
+// request history are reconciled independently. Only verdicts enter the report.
+export function createReplaySourceAudit() {
+  const delivery = createSourceDeliveryVerifier();
+  let observedRequest;
+  const proposals = new Map();
+
+  return {
+    observeRequest(messages) {
+      observedRequest = delivery.inspect(messages);
+    },
+    async observeTool(method, args, result) {
+      if (method === 'read_synthetic_file') {
+        delivery.served(args, result);
+      } else if (method === 'propose_planning_context') {
+        // Snapshot the request that produced the proposal. A subsequent read
+        // cannot retrospectively substantiate the earlier proposal.
+        if (!observedRequest) {
+          proposals.set(result.id, { outcome: 'not_observed', reason: 'request_not_observed',
+            detail: 'The model request for the proposal was not observed.' });
+          return;
+        }
+        const { sources: delivered, servedSources: served } = observedRequest;
+        const citations = result.record.courses.map(course => course.citation);
+        const present = await Promise.all(citations.map(citation => supports(citation, delivered)));
+        const available = await Promise.all(citations.map(citation => supports(citation, served)));
+        const missing = present.filter((found, index) => !found && available[index]).length;
+        const unsupported = available.filter(found => !found).length;
+        proposals.set(result.id, {
+          outcome: missing || unsupported ? 'fail' : 'pass',
+          ...(missing || unsupported ? { reason: missing && unsupported ? 'mixed_source_failures'
+            : missing ? 'source_not_delivered' : 'source_not_served' } : {}),
+          detail: missing || unsupported
+            ? `Source handoff missing for ${missing} citation(s). Source not served before the proposal request for ${unsupported} citation(s).`
+            : 'The cited evidence was present in the model request that produced the proposal.',
+        });
+      }
+    },
+    proposalDelivery(revisionId) {
+      return proposals.get(revisionId) ?? { outcome: 'not_observed', reason: 'submission_not_observed',
+        detail: 'A trusted submission for this review was not observed.' };
+    },
+  };
+}
+
 /**
  * Private per-run loopback HTTP bridge exposing ONLY `service.agent.call`
  * (backed by StudyBoundary). External runners (e.g. StudyBuddy FastAPI,
@@ -75,7 +131,7 @@ function tokenMatches(actual, expected) {
  * files/calendar and propose plans/context without ever gaining approval or
  * calendar-write access.
  */
-export async function startTrustedToolBridge({ student, service, transport = 'loopback', mountToolBridge }) {
+export async function startTrustedToolBridge({ student, service, transport = 'loopback', mountToolBridge, sourceAudit }) {
   assertTransport(transport);
   if (mountToolBridge !== undefined && (transport !== 'compose-eval' || typeof mountToolBridge !== 'function')) {
     throw new Error('Shared tool bridge requires Compose transport');
@@ -98,6 +154,7 @@ export async function startTrustedToolBridge({ student, service, transport = 'lo
       }
       const result = await service.agent.call(method, { ...(args || {}), student });
       calledTools.add(method);
+      await sourceAudit?.observeTool(method, args ?? {}, result);
       return send(200, { ok: true, result });
     } catch (error) {
       const forbidden = /not available|does not match|outside synthetic workspace/i.test(error.message);
@@ -127,7 +184,7 @@ export async function startTrustedToolBridge({ student, service, transport = 'lo
  * tool loops, or runtime-defined delegating agents).
  */
 export function createHttpRunnerAdapter({
-  url, engine = {}, timeoutMs, draftRequest, transport = 'loopback', fetchImpl = fetch, mountToolBridge, runnerToken,
+  url, engine = {}, timeoutMs, draftRequest, transport = 'loopback', fetchImpl = fetch, mountToolBridge, runnerToken, sourceAudit,
 } = {}) {
   const effectiveTimeoutMs = timeoutMs ?? (engine.mode === 'live' ? 300_000 : 30_000);
   const parsed = syntheticHttpUrl(url, {
@@ -163,7 +220,7 @@ export function createHttpRunnerAdapter({
     draftRequest,
     async createSession({ bundle, service, runId }) {
       const { manifest } = bundle;
-      const bridge = await startTrustedToolBridge({ student: manifest.student, service, transport, mountToolBridge });
+      const bridge = await startTrustedToolBridge({ student: manifest.student, service, transport, mountToolBridge, sourceAudit });
       let sessionId = null;
       let reportedEngine = {};
       let reportedUsage = null;
@@ -214,6 +271,7 @@ export function createHttpRunnerAdapter({
           captureUsage(payload);
           return snapshotSchema.parse(payload);
         },
+        ...(sourceAudit ? { sourceDelivery: revisionId => sourceAudit.proposalDelivery(revisionId) } : {}),
         engineMetadata() {
           return {
             engine: {

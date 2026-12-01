@@ -45,6 +45,44 @@ function minutesByCourse(plan) {
   return totals;
 }
 
+test('an explicit plan end stays independent of availability, planner options, and deadline clamps', () => {
+  const profile = {
+    student: 'scoped-plan',
+    timezone: 'America/Sao_Paulo',
+    targetHours: 2,
+    studyWindows: [3, 5].map(weekday => ({ weekday, start: '14:00', end: '15:00' })),
+    availabilityThrough: '2026-11-29',
+    requestedThrough: '2026-11-11',
+    courses: [{ name: 'Statistics', deadline: '2026-12-14T09:00:00-03:00', source: 'synthetic:stats' }],
+  };
+  const plan = makePlan(profile, [], { weeks: 4, today: '2026-11-02' });
+  assert.deepEqual(plan.horizon, { weeks: 2, through: '2026-11-11', clampedBy: 'requested', requestedThrough: '2026-11-11' });
+  assert.deepEqual(plan.future.map(block => block.start.dateTime.slice(0, 10)), ['2026-11-11']);
+  assert.equal(plan.outlook[1].shortfall, 1);
+
+  const availabilityLimited = makePlan({ ...profile, requestedThrough: '2026-12-06' }, [], { weeks: 1 });
+  assert.deepEqual(availabilityLimited.horizon, {
+    weeks: 4, through: '2026-11-29', clampedBy: 'availability_through', requestedThrough: '2026-12-06',
+  });
+
+  const deadlineLimited = makePlan({
+    ...profile, requestedThrough: '2026-11-22',
+    courses: [{ ...profile.courses[0], deadline: '2026-11-05T09:00:00-03:00' }],
+  }, [], { weeks: 3 });
+  assert.deepEqual(deadlineLimited.horizon, {
+    weeks: 1, through: '2026-11-08', clampedBy: 'earliest_deadline', requestedThrough: '2026-11-22',
+  });
+  assert.equal(deadlineLimited.near.length, 1);
+
+  const plannerLimited = makePlan({
+    ...profile, requestedThrough: '2027-03-01', availabilityThrough: '2027-03-01',
+    courses: [{ ...profile.courses[0], deadline: '2027-03-01T15:00:00-03:00' }],
+  }, [], { weeks: 1 });
+  assert.deepEqual(plannerLimited.horizon, {
+    weeks: 16, through: '2027-02-21', clampedBy: 'planner_limit', requestedThrough: '2027-03-01',
+  });
+});
+
 test('planner multi-course rotation is independent of weekday parity across Wed+Fri, Wed+Thu, and Tue+Thu', () => {
   const baseProfile = {
     student: 'parity-check',
@@ -253,6 +291,16 @@ test('previewPlan is side-effect-free, matches draft on confirmed context, suppo
   const drafted2 = await draft(calendar, 'bruno', { weeks: 2 }, { requireStaged: true });
   await proposePlanningContext('bruno', { ...candidateRecord, targetHours: 4 });
   await assert.rejects(() => applyApproved(calendar, 'bruno', drafted2.id, 'near'), /STALE/);
+
+  const shorter = { ...candidateRecord, requestedThrough: '2026-11-08' };
+  const reviewedShorter = await proposePlanningContext('bruno', shorter);
+  await confirmPlanningContext('bruno', reviewedShorter.id, ['Plan for one week. Keep two weeks of availability.']);
+  const shorterPreview = await boundary.call('preview_plan', { student: 'bruno', weeks: 2 });
+  const shorterDraft = await boundary.call('draft_study_plan', { student: 'bruno', weeks: 2 });
+  assert.deepEqual(shorterDraft.horizon, { weeks: 1, through: '2026-11-08', clampedBy: 'requested', requestedThrough: '2026-11-08' });
+  assert.deepEqual(shorterPreview.horizon, shorterDraft.horizon);
+  assert.deepEqual(canonicalSchedule(shorterPreview.plan), canonicalSchedule(shorterDraft));
+  assert.equal((await loadState('bruno')).planningContext.confirmed.record.through, '2026-11-15');
 });
 
 test('anti-leakage strips caseId from POST /sessions and read_planning_context, stages sealed bundles via workspaceSource, blocks ID-keyed answer cheating, and supports 0-LLM trusted draft', async t => {

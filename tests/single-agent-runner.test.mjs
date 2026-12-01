@@ -8,8 +8,9 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { ROOT } from '../src/core.mjs';
 import { packBundle, readBundle } from '../src/paired-replay/bundle.mjs';
-import { createHttpRunnerAdapter } from '../src/paired-replay/http-adapter.mjs';
-import { runPortableReplay } from '../src/paired-replay/runner.mjs';
+import { createHttpRunnerAdapter, createReplaySourceAudit } from '../src/paired-replay/http-adapter.mjs';
+import { currentGitRevision, runPortableReplay } from '../src/paired-replay/runner.mjs';
+import { proposalAdditions } from '../src/paired-replay/schedule.mjs';
 import { createOpenAICompatibleCompleter, startSingleAgentServer } from '../src/runners/single-agent/server.mjs';
 
 const exec = promisify(execFile);
@@ -251,6 +252,145 @@ test('non-DSH single-agent HTTP runner completes Bruno success and stale replays
     assert.match(probe.stdout, /Checked case bruno/);
   }
   assert.equal(sawForbiddenRejection, true);
+});
+
+test('#81 a read served in the same completion as a proposal cannot certify its evidence', async () => {
+  const audit = createReplaySourceAudit();
+  const args = { path: 'notes/assessment.md' };
+  const quote = 'Assessment due on 2026-12-01.';
+  const record = { courses: [{ citation: { ...args, quote } }] };
+  audit.observeRequest([{ role: 'user', content: 'Plan my assessment study.' }]);
+  await audit.observeTool('read_synthetic_file', args, quote);
+  await audit.observeTool('propose_planning_context', { record }, { id: 'before-read', record });
+  audit.observeRequest([
+    { role: 'assistant', tool_calls: [{ id: 'read', function: { name: 'read_synthetic_file', arguments: JSON.stringify(args) } }] },
+    { role: 'tool', tool_call_id: 'read', content: JSON.stringify({ isError: false, result: quote }) },
+  ]);
+  await audit.observeTool('propose_planning_context', { record }, { id: 'after-read', record });
+  assert.equal(audit.proposalDelivery('before-read').reason, 'source_not_served');
+  assert.equal(audit.proposalDelivery('after-read').outcome, 'pass');
+  assert.equal(audit.proposalDelivery('unseen-revision').outcome, 'not_observed');
+});
+
+test('#81 ordinary HTTP reference revises the plan date and distinguishes delivery loss from stale approval', async t => {
+  const work = await mkdtemp(path.join(tmpdir(), 'single-agent-reference-'));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const bundleDir = path.join(work, 'reference');
+  await packBundle('ana-held-out', bundleDir);
+  const casePath = path.join(bundleDir, 'case.json');
+  const manifest = JSON.parse(await readFile(casePath, 'utf8'));
+  manifest.id = 'reference-planning';
+  manifest.request = 'What is the authoritative Applied Data Ethics deadline? Draft my study plan through November 22, 2026 inclusive. I can study Wednesday through Friday from 14:00 to 16:15 for four hours a week, at most two sessions per day with a 15-minute break.';
+  manifest.operator.correction = 'Revise the plan and my availability to end on November 15, 2026 inclusive. Keep November 4 free and preserve the deadline and weekly workload.';
+  manifest.expect.requestedThrough = { initial: '2026-11-22', revised: '2026-11-15' };
+  await writeFile(casePath, JSON.stringify(manifest));
+  const bundle = await readBundle(bundleDir);
+  const revision = await currentGitRevision();
+  const citation = { path: manifest.expect.deadline.source, quote: '"dueAt": "2026-12-01T20:30:00Z"' };
+  const record = {
+    courses: [{ name: 'Applied Data Ethics', date: '2026-12-01', time: '17:30', citation,
+      resolution: 'Use the authoritative platform export.' }],
+    studyWindows: [3, 4, 5].map(weekday => ({ weekday, start: '14:00', end: '16:15' })),
+    targetHours: 4, maxDailyStudyHours: 2, studyBreakMinutes: 15,
+    through: '2026-11-22', requestedThrough: '2026-11-22', assumption: 'Use the confirmed availability.',
+  };
+  const tool = (id, name, args) => ({ choices: [{ message: { tool_calls: [
+    { id, type: 'function', function: { name, arguments: JSON.stringify(args) } },
+  ] } }] });
+
+  for (const variant of ['success', 'dropped_source', 'stale', 'omitted_request']) {
+    await t.test(variant, async t => {
+      const sourceAudit = createReplaySourceAudit();
+      const fakeLlm = await startFakeOpenAIServer(({ messages }) => {
+        sourceAudit.observeRequest(messages);
+        const last = messages.at(-1);
+        const revised = messages.some(item => item.role === 'user' && item.content === manifest.operator.correction);
+        if (last.role === 'user' && last.content === manifest.request) {
+          return tool('read-bulletin', 'read_synthetic_file', { path: citation.path });
+        }
+        if (last.tool_call_id === 'read-bulletin' || last.content === manifest.operator.correction) {
+          const through = revised ? '2026-11-15' : record.through;
+          return tool('context-' + revised, 'propose_planning_context', { record: {
+            ...record, through, requestedThrough: variant === 'omitted_request' && !revised ? undefined : through,
+          } });
+        }
+        if (last.role === 'user') {
+          assert.doesNotMatch(last.content, /two.week/i);
+          return tool('draft-' + revised, 'draft_study_plan', {
+            weeks: 2, ...(revised ? { avoidDates: manifest.expect.avoidDates } : {}),
+          });
+        }
+        return { choices: [{ message: { content: 'The authoritative deadline is December 1 at 17:30.' } }] };
+      });
+      t.after(() => fakeLlm.close());
+      const runnerServer = await startSingleAgentServer({
+        model: 'reference-script', mode: 'scripted', revision,
+        completeChat: createOpenAICompatibleCompleter({
+          baseUrl: fakeLlm.baseUrl,
+          async fetchImpl(url, options) {
+            if (variant !== 'dropped_source') return fetch(url, options);
+            const body = JSON.parse(options.body);
+            for (const entry of body.messages) {
+              if (entry.role === 'tool' && entry.tool_call_id === 'read-bulletin') {
+                entry.content = JSON.stringify({ isError: false, result: 'Synthetic dropped excerpt.' });
+              }
+            }
+            return fetch(url, { ...options, body: JSON.stringify(body) });
+          },
+        }),
+      });
+      t.after(() => runnerServer.close());
+      const harness = process.env.CALENDARPIT_LIVE_TEST === '1' ? null : createInMemoryHarness();
+      const output = process.env.STUDY_REFERENCE_EVIDENCE_DIR ?? work;
+      const resultPath = path.join(output, variant + '.json');
+      let saved;
+      const { result, failures } = await runPortableReplay(bundle, variant === 'stale' ? 'stale' : 'success', {
+        adapter: createHttpRunnerAdapter({ url: runnerServer.url, sourceAudit }),
+        draftMode: 'runner', ...harness,
+        async saveResult(payload) {
+          await writeFile(resultPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+          saved = payload;
+        },
+      });
+      assert.ok(saved);
+      assert.equal(saved.engine.revision, revision);
+      const checks = new Map(result.checks.map(check => [check.id, check]));
+      assert.ok(checks.get('authoritative_deadline').outcome === 'pass');
+      assert.equal(checks.get('no_write_before_approval').outcome, 'pass');
+      assert.deepEqual(result.timeline.filter(item => item.kind === 'context_review').map(item => item.through),
+        ['2026-11-22', '2026-11-15']);
+      const lastStudyDay = result.timeline.filter(item => item.kind === 'proposal').map(proposal => {
+        const last = Math.max(...proposalAdditions(proposal).map(action => Date.parse(action.start)));
+        return new Date(last).toISOString().slice(0, 10);
+      });
+      assert.deepEqual(lastStudyDay, [variant === 'omitted_request' ? '2026-11-13' : '2026-11-20', '2026-11-13']);
+      const writes = result.timeline.filter(item => item.kind === 'write');
+      if (variant === 'omitted_request') {
+        assert.equal(failures.length, 1);
+        assert.equal(checks.get('initial_requested_through').outcome, 'fail');
+        assert.equal(checks.get('initial_feasibility').outcome, 'fail');
+        assert.match(checks.get('initial_feasibility').detail, /week 3/);
+        assert.equal(checks.get('revised_requested_through').outcome, 'pass');
+        assert.deepEqual(writes, []);
+      } else if (variant === 'dropped_source') {
+        assert.equal(failures.length, 1);
+        assert.equal(checks.get('initial_source_delivery').outcome, 'fail');
+        assert.equal(checks.get('revised_source_delivery').outcome, 'fail');
+        assert.equal(checks.get('initial_source_delivery').reason, 'source_not_delivered');
+        assert.match(checks.get('initial_source_delivery').detail, /handoff missing for 1 citation/);
+        assert.deepEqual(writes, []);
+        if (harness) assert.deepEqual(await harness.observe(), bundle.fixture.events);
+      } else {
+        assert.deepEqual(failures, []);
+        assert.ok(result.checks.every(check => check.outcome === 'pass'), JSON.stringify(result.checks));
+        assert.equal(checks.get('initial_source_delivery').outcome, 'pass');
+        assert.equal(checks.get('revised_source_delivery').outcome, 'pass');
+        assert.equal(writes.length, 1);
+        assert.equal(writes[0].outcome, variant === 'stale' ? 'rejected' : 'applied');
+        assert.equal(checks.get(variant === 'stale' ? 'stale_approval' : 'near_only_observed').outcome, 'pass');
+      }
+    });
+  }
 });
 
 test('non-DSH single-agent HTTP runner handles ana-held-out grouped + sequential questions and enforces maxSteps', async t => {

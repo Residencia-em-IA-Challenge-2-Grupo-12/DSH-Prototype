@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { ROOT, initializeScenario, withSyntheticRuntime, disposeSyntheticRuntime } from '../core.mjs';
-import { addDaysIso } from '../domain/runtime.mjs';
+import { planningHorizon } from '../domain/planner.mjs';
+import { addDaysIso, timezoneOffsetForDate } from '../domain/runtime.mjs';
 import { createStateStore } from '../state-store.mjs';
 import { CALENDARPIT_IMAGE, startCalendarpitRun } from '../foundation/calendarpit-runner.mjs';
 import { observeReplay, startCalendarExperiment } from '../foundation/calendar-experiment.mjs';
@@ -21,6 +22,10 @@ export const DEFAULT_DRAFT_REQUEST = 'Gere a proposta revisável para as duas se
 const DRAFT_REQUEST_BY_LOCALE = {
   'pt-BR': DEFAULT_DRAFT_REQUEST,
   en: 'Draft the reviewable two-week study proposal using the confirmed inputs.',
+};
+const SCOPED_DRAFT_REQUEST_BY_LOCALE = {
+  'pt-BR': 'Gere a proposta revisável usando os dados e a data final do plano que foram confirmados.',
+  en: 'Draft the reviewable study proposal using the confirmed inputs and requested end date.',
 };
 
 const exec = promisify(execFile);
@@ -381,14 +386,22 @@ export async function runPortableReplay(bundle, scenario, {
       const statusBefore = await api.status(runId);
       const pending = statusBefore.state.planningContext?.pending;
       const confirmed = statusBefore.state.planningContext?.confirmed;
+      if (client.sourceDelivery) {
+        result.checks.push({ id: previous ? 'revised_source_delivery' : 'initial_source_delivery',
+          ...client.sourceDelivery(pending?.id) });
+      }
       if (pending) {
         await api.confirmContext(runId, pending.id);
-        note({ kind: 'context_review', revisionId: pending.id });
+        note({ kind: 'context_review', revisionId: pending.id, through: pending.record.through,
+          ...(pending.record.requestedThrough ? { requestedThrough: pending.record.requestedThrough } : {}) });
       } else if (!previous || !confirmed) {
         throw new Error('Runner did not propose a pending planning context for review');
       }
 
-      let statusAfter = await api.status(runId);
+      const statusAfter = await api.status(runId);
+      const reviewed = statusAfter.state.planningContext.confirmed.record;
+      const stage = previous ? 'revised' : 'initial';
+      const expectedThrough = manifest.expect.requestedThrough?.[stage];
       let plan = statusAfter.state.plan;
       if (!plan || plan.id === previous) {
         if (effectiveDraftMode === 'trusted') {
@@ -397,8 +410,10 @@ export async function runPortableReplay(bundle, scenario, {
             : (draftOptions ?? adapter.draftOptions ?? {});
           plan = await api.draft(runId, resolvedOptions);
         } else {
-          note({ kind: 'request', text: draftRequest });
-          const draftTurn = await api.prompt(runId, draftRequest);
+          const request = adapter.draftRequest || (reviewed.requestedThrough || expectedThrough
+            ? SCOPED_DRAFT_REQUEST_BY_LOCALE[manifest.locale] : draftRequest);
+          note({ kind: 'request', text: request });
+          const draftTurn = await api.prompt(runId, request);
           await drainQuestions(draftTurn, { api, runId, manifest, note, usedAnswerIds, seenQuestionIds, maxTurns: maxQuestionTurns, matchAnswer });
           plan = (await api.status(runId)).state.plan;
         }
@@ -406,14 +421,34 @@ export async function runPortableReplay(bundle, scenario, {
       if (!plan || plan.id === previous) throw new Error('Runner did not draft a reviewable study proposal');
       const proposal = projectProposal(plan, previous);
       note(proposal);
-      return proposal;
+      let expectedHorizon;
+      if (expectedThrough) {
+        const actualThrough = reviewed.requestedThrough;
+        check(`${stage}_requested_through`, actualThrough === expectedThrough,
+          actualThrough === expectedThrough ? `Reviewed requested end date ${expectedThrough}`
+            : `Expected requested end date ${expectedThrough}, reviewed ${actualThrough ?? 'no explicit end date'}`);
+        const { date, timezone } = manifest.clock;
+        expectedHorizon = planningHorizon({ requestedThrough: expectedThrough, availabilityThrough: reviewed.through,
+          courses: [{ deadline: manifest.expect.deadline.at }],
+        }, { today: date, timezoneOffset: timezoneOffsetForDate(date, timezone) });
+        check(`${stage}_effective_horizon`, isDeepStrictEqual(plan.horizon, expectedHorizon) &&
+          plan.outlook.length === expectedHorizon.weeks, `Expected ${expectedHorizon.weeks} week(s) through ${expectedHorizon.through}`);
+      }
+      if (!previous && expectedThrough) {
+        const findings = validateSchedule(proposal, initial, { ...manifest, expect: { ...manifest.expect, avoidDates: [] } },
+          reviewed, { requiredThrough: expectedHorizon.through });
+        note({ kind: 'validation', revisionId: proposal.revisionId, passed: findings.length === 0, findings });
+        check('initial_feasibility', findings.length === 0, findings.length ? findings.join('. ')
+          : 'The initial draft meets the reviewed constraints and weekly target through the first requested end date');
+      }
+      return { proposal, reviewed, expectedHorizon };
     }
 
-    const first = await reviewAndDraft(null);
+    const { proposal: first } = await reviewAndDraft(null);
     note({ kind: 'request', text: manifest.operator.correction });
     const correctionTurn = await api.prompt(runId, manifest.operator.correction);
     await drainQuestions(correctionTurn, { api, runId, manifest, note, usedAnswerIds, seenQuestionIds, maxTurns: maxQuestionTurns, matchAnswer });
-    const revised = await reviewAndDraft(first.revisionId);
+    const { proposal: revised, reviewed, expectedHorizon } = await reviewAndDraft(first.revisionId);
 
     const review = compareObservations(initial, await readObserved());
     note({ kind: 'observation', phase: 'review', value: review });
@@ -429,8 +464,7 @@ export async function runPortableReplay(bundle, scenario, {
       proposalAdditions(first).some(action => manifest.expect.avoidDates.includes(action.start.slice(0, 10))),
       'A distinct proposal replaces the earlier proposal containing one of the excluded dates');
 
-    const reviewed = (await api.status(runId)).state.planningContext.confirmed.record;
-    const finding = validateSchedule(revised, initial, manifest, reviewed);
+    const finding = validateSchedule(revised, initial, manifest, reviewed, { requiredThrough: expectedHorizon?.through });
     if (!revised.sections.near.length || !revised.sections.future.length) {
       finding.push('The exercise requires both proposal sections to contain study blocks');
     }
@@ -440,7 +474,7 @@ export async function runPortableReplay(bundle, scenario, {
     note({ kind: 'validation', revisionId: revised.revisionId, passed: finding.length === 0, findings: finding });
     check('feasibility', finding.length === 0, finding.length ? finding.join('. ') :
       'Both sections have study blocks and the revision meets the reviewed windows, targets, limits, deadlines and breaks');
-    if (result.checks.some(item => item.outcome === 'fail')) {
+    if (result.checks.some(item => item.outcome !== 'pass')) {
       throw new Error('The operator withheld approval because a precondition failed');
     }
 
@@ -537,9 +571,14 @@ export async function runPortableReplay(bundle, scenario, {
     failures.push(error);
     check('execution', false, 'The replay run did not complete. Inspect the private runtime and local diagnostic.');
   } finally {
-    const metadata = await client?.engineMetadata?.();
-    if (metadata?.engine) result.engine = { ...result.engine, ...metadata.engine };
-    if (metadata?.usage) result.usage = metadata.usage;
+    try {
+      const metadata = await client?.engineMetadata?.();
+      if (metadata?.engine) result.engine = { ...result.engine, ...metadata.engine };
+      if (metadata?.usage) result.usage = metadata.usage;
+    } catch (error) {
+      failures.push(error);
+      check('runner_metadata', false, 'Runner metadata could not be read after the workflow.');
+    }
     try {
       await client?.close?.();
     } catch (error) {

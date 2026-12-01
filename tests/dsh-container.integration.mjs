@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFile,spawnSync} from 'node:child_process';
 import {promisify} from 'node:util';
-import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {mkdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {tmpdir} from 'node:os';
+import {makeSocketTempDirectory} from './socket-temp-directory.mjs';
 import {ROOT,initializeScenario,loadState,getRecoveryClaim,digest} from '../src/core.mjs';
 import {startStudyBroker} from '../src/foundation/study-broker.mjs';
 import {startCalendarpitRun} from '../src/foundation/calendarpit-runner.mjs';
@@ -29,7 +29,7 @@ for(const student of ['ana','bruno'])for(let repeat=1;repeat<=repeats;repeat++)t
   const mount=(source,target)=>['--mount',`type=bind,source=${source},target=${target},readonly`];
   const restrictions=['--user','node','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges:true',
     '--tmpfs','/tmp:rw,nosuid,nodev','--memory','768m','--cpus','1','--pids-limit','256','--network',network];
-  let created=false,broker,simulator,agentProcess,control,agentExit;const directory=await mkdtemp(join(tmpdir(),'study-container-run-'));const previous=process.env.STUDY_ATLAS_RUNTIME_DIR;
+  let created=false,broker,simulator,agentProcess,control,agentExit;const directory=await makeSocketTempDirectory('study-container-run-');const previous=process.env.STUDY_ATLAS_RUNTIME_DIR;
   try {
     process.env.STUDY_ATLAS_RUNTIME_DIR=directory;
     const fixture=JSON.parse(await readFile(new URL(`../fixtures/calendars/${student}.json`,import.meta.url),'utf8'));

@@ -12,6 +12,7 @@ import {createGatewayRoute} from '../src/foundation/dsh-model-route.mjs';
 import {StudySession} from '../src/sdk-session.mjs';
 import {createStudyBoundary} from '../src/foundation/study-boundary.mjs';
 import {startStudyBroker} from '../src/foundation/study-broker.mjs';
+import {makeSocketTempDirectory} from './socket-temp-directory.mjs';
 
 test('actual DSH uses only the isolated gateway and records a simulated provider charge',{timeout:30000},async()=>{
   const directory=await mkdtemp(join(tmpdir(),'study-dsh-route-'));let budget,server,child;const upstream=[];
@@ -61,7 +62,7 @@ test('actual DSH uses only the isolated gateway and records a simulated provider
 });
 
 test('actual DSH uses the broker-only calendar tool through a simulated model',{timeout:30000},async()=>{
-  const directory=await mkdtemp(join(tmpdir(),'study-dsh-broker-'));let budget,server,session,broker,calls=0,writes=0,diagnostic='';const seen=[];
+  const directory=await makeSocketTempDirectory('study-dsh-broker-');let budget,server,session,broker,calls=0,writes=0,diagnostic='';const seen=[];
   const previous=process.env.STUDY_ATLAS_RUNTIME_DIR;
   try {
     process.env.STUDY_ATLAS_RUNTIME_DIR=directory;
@@ -139,7 +140,7 @@ test('the application session wrapper can use the DSH gateway route without prov
 });
 
 test('a missing broker prevents a DSH model request',{timeout:30000},async()=>{
-  const directory=await mkdtemp(join(tmpdir(),'study-missing-broker-'));let budget,server,session,calls=0;
+  const directory=await makeSocketTempDirectory('study-missing-broker-');let budget,server,session,calls=0;
   const previous=process.env.STUDY_ATLAS_RUNTIME_DIR;
   try {
     process.env.STUDY_ATLAS_RUNTIME_DIR=directory;
@@ -165,7 +166,7 @@ test('a missing broker prevents a DSH model request',{timeout:30000},async()=>{
 });
 
 test('losing the broker during a turn prevents the next DSH model request',{timeout:30000},async()=>{
-  const directory=await mkdtemp(join(tmpdir(),'study-broker-loss-'));let budget,server,session,broker,calls=0;
+  const directory=await makeSocketTempDirectory('study-broker-loss-');let budget,server,session,broker,calls=0;
   const previous=process.env.STUDY_ATLAS_RUNTIME_DIR;
   try {
     process.env.STUDY_ATLAS_RUNTIME_DIR=directory;

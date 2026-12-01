@@ -17,7 +17,7 @@ export function registerStudyTools(server,call,{coldStart=false,browserStudy=fal
     focusCourse:z.string().max(200).optional(),
   };
   const targetInput=coldStart
-    ? 'Uses the already confirmed hours per week for every week. Change those hours through a new reviewed context.'
+    ? 'Uses the confirmed hours per week and any confirmed requestedThrough date. Omit weeks when that date is confirmed. Change the confirmed inputs through a new reviewed context.'
     : 'Hours are the target per week and must be a whole number.';
   server.registerTool('draft_study_plan',{
     description:`Create or revise a reviewable plan in one-hour blocks. ${targetInput} Use avoidDates for specified dates off, preferredPeriod as a soft preference and focusCourse only when explicitly requested. ${coldStart?'Use course-coverage only to show a requested alternative that gives uncovered courses a feasible first block. Omit focusCourse for that alternative. ':''}The human separately approves any calendar changes.`,

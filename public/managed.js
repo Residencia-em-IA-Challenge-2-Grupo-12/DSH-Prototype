@@ -14,6 +14,8 @@ const words={
     calendar:'Your week · calendar and proposal',proposal:'Review proposal',near:'Coming week',future:'Future tentative blocks',
     approveNear:'Approve coming week',approveFuture:'Approve future blocks',applying:'Applying…',
     coverageAlternative:'Course coverage alternative · includes a first block for each course when feasible.',
+    planThrough:'Proposal through',scopeAvailability:'Limited by confirmed availability.',scopeDeadline:'Limited to the week of the earliest assessment deadline.',
+    scopeLimit:'Limited to 16 weeks.',shortfallWeek:'Week',shortfallHours:'study hours below target',
     approvalNote:'Chat messages do not apply calendar changes. Review each section and use its separate approval button.',
     messageLabel:'Your message',showChanges:'Show proposed changes',blocks:'blocks',hours:'study hours',noEvents:'Start a synthetic run to inspect its calendar.',working:'The agent is working…',waiting:'Your answer is needed. The execution timer is paused while you answer.',ready:'Ready for your next message.',typeInstead:'Type a different answer',otherAnswer:'Other answer (optional for multiple selection)',typedAnswer:'Your answer',dismissQuestion:'Dismiss question',questionDismissed:'Question dismissed. Calendar changes were not approved.',answerRequired:'Choose an option or type an answer for every question.',answerTooLong:'Keep each typed answer within 2000 characters.',approved:'Approved changes applied.',answer:'Send answer',sent:'Message sent.',answered:'Answer sent. Calendar approval remains separate.',started:'Synthetic run started.',
     archived:'Run archived.',refreshed:'View refreshed.',none:'No active run',
@@ -34,6 +36,8 @@ const words={
     calendar:'Sua semana · calendário e proposta',proposal:'Revisar proposta',near:'Próxima semana',future:'Blocos futuros provisórios',
     approveNear:'Aprovar próxima semana',approveFuture:'Aprovar blocos futuros',applying:'Aplicando…',
     coverageAlternative:'Alternativa de cobertura · inclui um primeiro bloco por disciplina quando possível.',
+    planThrough:'Proposta até',scopeAvailability:'Limitada pela disponibilidade confirmada.',scopeDeadline:'Limitada à semana do primeiro prazo de avaliação.',
+    scopeLimit:'Limitada a 16 semanas.',shortfallWeek:'Semana',shortfallHours:'horas de estudo abaixo da meta',
     approvalNote:'Mensagens no chat não alteram o calendário. Revise cada seção e use o botão de aprovação correspondente.',
     messageLabel:'Sua mensagem',showChanges:'Mostrar alterações propostas',blocks:'blocos',hours:'horas de estudo',noEvents:'Inicie uma execução sintética para visualizar o calendário.',working:'O agente está trabalhando…',waiting:'Sua resposta é necessária. O tempo de execução fica pausado enquanto você responde.',ready:'Pronto para sua próxima mensagem.',typeInstead:'Digitar outra resposta',otherAnswer:'Outra resposta (opcional na seleção múltipla)',typedAnswer:'Sua resposta',dismissQuestion:'Dispensar pergunta',questionDismissed:'Pergunta dispensada. Nenhuma alteração no calendário foi aprovada.',answerRequired:'Escolha uma opção ou digite uma resposta para cada pergunta.',answerTooLong:'Use até 2000 caracteres em cada resposta digitada.',approved:'Alterações aprovadas e aplicadas.',answer:'Enviar resposta',sent:'Mensagem enviada.',answered:'Resposta enviada. A aprovação do calendário continua separada.',started:'Execução sintética iniciada.',
     archived:'Execução arquivada.',refreshed:'Visualização atualizada.',none:'Nenhuma execução ativa',
@@ -223,6 +227,16 @@ function renderProposal(state){
   const plan=state.state?.plan,key=JSON.stringify([run?.id,$('language').value,plan,state.recovery,state.calendar,state.state?.planningContext?.pending?.id]);
   if(key===proposalKey)return;
   proposalKey=key;$('proposal').replaceChildren();if(!plan)return;
+  if(plan.horizon?.requestedThrough){
+    const locale=$('language').value==='pt'?'pt-BR':'en';
+    const formatter=new Intl.DateTimeFormat(locale,{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
+    const date=formatter.format(new Date(plan.horizon.through+'T00:00:00Z'));
+    const reason={availability_through:'scopeAvailability',earliest_deadline:'scopeDeadline',planner_limit:'scopeLimit'}[plan.horizon.clampedBy];
+    $('proposal').append(node('p',reason?`${t('planThrough')} ${date}. ${t(reason)}`:`${t('planThrough')} ${date}`));
+    for(const week of plan.outlook.filter(item=>item.shortfall>0)){
+      $('proposal').append(node('p',`${t('shortfallWeek')} ${week.week} · ${week.shortfall} ${t('shortfallHours')}`));
+    }
+  }
   for(const section of ['near','future']){
     const box=node('section','');box.className='proposal-section';
     const label=section==='near'?'near':'future';

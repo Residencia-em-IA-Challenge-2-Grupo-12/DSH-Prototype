@@ -1,18 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir,readFile} from 'node:fs/promises';
+import {readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-import {ROOT,initializeScenario,runtimeDir} from '../src/core.mjs';
+import {ROOT,initializeScenario} from '../src/core.mjs';
 import {createStudyBoundary} from '../src/foundation/study-boundary.mjs';
 import {startStudyBroker} from '../src/foundation/study-broker.mjs';
+import {makeSocketTempDirectory} from './socket-temp-directory.mjs';
 
-test('the broker-only MCP can read and draft but cannot approve or fall back on disconnect',async()=>{
+test('the broker-only MCP can read and draft but cannot approve or fall back on disconnect',async t=>{
   const fixture=JSON.parse(await readFile(new URL('../fixtures/calendars/ana.json',import.meta.url),'utf8'));
   let writes=0;const calendar={events:async()=>structuredClone(fixture.events),create:async()=>{writes++;throw new Error('unexpected write');}};
   await initializeScenario(calendar,'ana');
-  const directory=join(runtimeDir(),'ipc');await mkdir(directory,{mode:0o700});const socketPath=join(directory,'agent.sock');
+  const directory=await makeSocketTempDirectory('study-mcp-broker-', 'agent.sock');
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const socketPath=join(directory,'agent.sock');
   let server=await startStudyBroker({socketPath,boundary:createStudyBoundary({student:'ana',calendar})});
   const transport=new StdioClientTransport({command:process.execPath,args:[ROOT+'/src/mcp-broker.mjs'],
     env:{PATH:process.env.PATH,STUDY_BROKER_SOCKET:socketPath}});

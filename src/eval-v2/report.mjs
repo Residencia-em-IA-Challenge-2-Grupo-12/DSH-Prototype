@@ -186,6 +186,20 @@ function nullResult(rows, pairs) {
     recommendation: h0PassesAll && h0TiesAll ? 'H0' : null };
 }
 
+function planningSummary(rows) {
+  const audited = rows.filter(row => row.planningAudit?.version === 2);
+  if (!audited.length) return {};
+  const coverage = audited.flatMap(row => row.planningAudit.coverage);
+  const requests = audited.flatMap(row => row.planningAudit.requests);
+  return { planningAudit: {
+    version: 2, auditedRuns: audited.length, completedRuns: audited.filter(row => row.status === 'completed').length,
+    unobservedDraftStages: audited.length * 2 - coverage.length,
+    coverageByStatus: Object.fromEntries(groups(coverage, item => item.status).map(group => [group[0].status, group.length])),
+    observedRequests: requests.length, missingPreloads: requests.filter(item => !item.preloadPresent).length,
+    requestsMissingServedReads: requests.filter(item => item.presentReadResults < item.servedReadResults).length,
+  } };
+}
+
 export function buildReport({ runs, stage, tieBreakCaseId }) {
   if (stage !== 'dev' && stage !== 'sealed') throw new Error('Unknown evaluation stage');
   const pairs = pairwise(runs);
@@ -198,6 +212,7 @@ export function buildReport({ runs, stage, tieBreakCaseId }) {
   return {
     stage,
     totals: summary(runs),
+    ...planningSummary(runs),
     byArm: Object.fromEntries(ARMS.map(arm => [arm, summary(runs.filter(row => row.arm === arm))])),
     gates: Object.fromEntries(gateNames.map(name => {
       const observed = runs.filter(row => row.status === 'completed' && row.gates?.[name]);

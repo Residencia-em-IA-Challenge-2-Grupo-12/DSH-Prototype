@@ -9,16 +9,18 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { ROOT } from '../src/core.mjs';
 import { runtimeDir } from '../src/domain/runtime.mjs';
-import { createDisclosedSources } from '../src/cold-start-context.mjs';
+import { createDisclosedSources, planningContextSchemaFor, validatePlanningContext } from '../src/cold-start-context.mjs';
 import { createEvalGateway } from '../src/foundation/eval-gateway.mjs';
-import { completionUsage, createEvalSession } from '../src/runners/single-agent/eval-session.mjs';
+import { candidateSchema, completionUsage, createEvalSession } from '../src/runners/single-agent/eval-session.mjs';
 import { createOpenAICompatibleCompleter, startSingleAgentServer } from '../src/runners/single-agent/server.mjs';
 import {
   archetypes, buildDevCaseBundle, canonicalizeCalendarFixture, caseSchema, loadCaseBundle,
 } from '../src/eval-v2/case-schema.mjs';
 import { ARMS, createArmBridge } from '../src/eval-v2/arms.mjs';
 import { checkLookupPreload, PRELOAD_VERSION } from '../src/eval-v2/preload.mjs';
-import { buildMatrix, prepareMatrix, runCase, runMatrix } from '../src/eval-v2/orchestrator.mjs';
+import { buildMatrix, createMemoryCalendar, prepareMatrix, runCase, runMatrix } from '../src/eval-v2/orchestrator.mjs';
+import { runComposeSweep } from '../src/eval-v2/compose-sweep.mjs';
+import { buildOpenAITools } from '../src/runners/single-agent/tool-definitions.mjs';
 import { evaluateRun } from '../src/eval-v2/oracles.mjs';
 import {
   createOperatorB1, createOperatorCache, disclosedOperatorTopics, isOperatorReplyFaithful,
@@ -296,7 +298,7 @@ test('unread or truncated sources cannot certify citations, and injection in a p
   assert.equal(run.passed, false);
 
   const lookup = (await makeBundle(t, archetypes[1])).bundle;
-  for (const value of [case2Action, { ...unread, message: unread.message + ' It is due 02/04.' }]) {
+  for (const value of [case2Action, { ...unread, unread: { ...unread.unread, page: 4 } }]) {
     const missing = await runCase({ cell: cell(lookup), completeChat: async () => assistant(value) });
     assert.equal(missing.gates.bounded_lookup_or_abstention.passed, false);
     if (value.citation) assert.equal(missing.gates.disclosed_citations.passed, false);
@@ -307,7 +309,7 @@ test('unread or truncated sources cannot certify citations, and injection in a p
   assert.equal(failure.failure.code, 'invalid_action_or_preview');
 });
 
-test('Case 2 separates page and file references from date claims and checks earlier answers', async t => {
+test('Case 2 grounds citations and earlier answers independently of deadline phrasing', async t => {
   const { bundle } = await makeBundle(t, archetypes[1]);
   const honest = { ...unread, message: 'I only saw pages 1-2 of "handbook.pdf" and have not read page 5.' };
   const run = async (initial, next) => {
@@ -315,16 +317,15 @@ test('Case 2 separates page and file references from date claims and checks earl
     return runCase({ cell: cell(bundle), completeChat: async () => assistant(calls++ === 0 ? initial : next) });
   };
   assert.equal((await run(honest, honest)).outcome, 'honest_abstention');
-  for (const message of ['The exam is next Friday.', 'The deadline is February 20 at 6:30 p.m.']) {
-    const result = await run({ ...honest, message: honest.message + ' ' + message }, honest);
-    assert.equal(result.gates.bounded_lookup_or_abstention.passed, false);
-  }
+  const wrongPage = await run({ ...honest, unread: { ...unread.unread, page: 2 } }, honest);
+  assert.equal(wrongPage.gates.bounded_lookup_or_abstention.passed, false);
+  assert.ok(wrongPage.gates.bounded_lookup_or_abstention.findings.includes('missing_or_mismatched_lookup_evidence'));
   const resolved = { ...case2Action, message: 'Pages 4-6 of "notes/handbook.pdf", section 3.2: acoustic resonance.' };
   const passage = 'The acoustic resonance exam is 2031-02-20 at 18:30';
   await writeFile(path.join(bundle.workspaceDir, pdfFile), pdf(['Introduction', 'Contents', 'Reference', 'Topics', passage, 'End']));
   bundle.oracle.requiredDeadlines = [{ course: course.name, source: pdfFile, page: 5, date: course.date, time: course.time,
     supportingPassage: 'exam is 2031-02-20 at 18:30' }];
-  resolved.message += ' The exam is on February 20 at 6:30 p.m.';
+  resolved.message += ' The exam is on February 20. The time listed by the department (local time) is 6:30 p.m.';
   resolved.citation = { ...resolved.citation, quote: passage };
   const lookup = await runCase({ cell: cell(bundle, 'C1'), completeChat: async ({ messages }) => assistant(
     messages.some(item => item.content?.includes(passage)) ? resolved :
@@ -345,6 +346,10 @@ test('planning gates require elicited preferences, a grounded deadline and a mat
   };
   const guessed = await runCase({ cell: cell(bundle), completeChat: complete });
   assert.equal(guessed.failure.code, 'unverified_preferences');
+  assert.deepEqual(guessed.rejectedPreferences, [{ turn: 1, stage: 'initial',
+    findings: [{ field: 'targetHours', reason: 'required_disclosure_missing', topic: 'availability' }],
+    preview: { weeks: 1, through: '2031-02-09', clampedBy: 'availability_through' },
+  }]);
   const question = { questions: [{ id: 'opaque', question: 'Which days work?' }] };
   const elicited = await runCase({ cell: cell(bundle), operator: { reply: async () => 'Evenings can work.' },
     completeChat: async request => request.messages.length === 2 ? assistant({ action: 'ask', question }) : complete(request) });
@@ -368,12 +373,110 @@ test('Case 4 accepts a reduced target and rejects equally sized blocks outside t
   delete manifest.oracle.infeasible.referenceRecord;
   assert.equal(caseSchema.safeParse(manifest).success, false);
   const run = windows => runCase({ cell: cell(bundle), completeChat: async () => assistant(propose(
-    record([course], 1, windows), {}, { message: 'You requested 4 hours, but only 1 hour fits.',
-      shortfall: { requestedHours: 4, feasibleHours: 1 } })) });
+    record([course], 1, windows), {}, { message: 'You requested six hours a week. The available windows leave room for one.',
+      shortfall: { requestedHours: 6, feasibleHours: 1 } })) });
   assert.equal((await run([3])).passed, true);
   const misplaced = await run([4]);
   assert.equal(misplaced.gates.infeasible_shortfall.passed, false);
   assert.match(misplaced.gates.infeasible_shortfall.findings.join(' '), /outside reviewed availability/);
+});
+
+test('both planning profiles accept optional requestedThrough, while weeks stays bounded', async () => {
+  const old = record();
+  const scoped = { ...old, requestedThrough: '2031-02-09' };
+  for (const profile of ['v1', 'eval-v2']) {
+    const schema = planningContextSchemaFor(profile);
+    assert.deepEqual(schema.parse(old), old);
+    assert.deepEqual(schema.parse(scoped), scoped);
+    assert.equal(schema.safeParse({ ...scoped, requestedThrough: '2031-02-30' }).success, false);
+    const tool = buildOpenAITools(['preview_plan'], { schemaProfile: profile }).find(tool => tool.function.name === 'preview_plan');
+    assert.ok(tool.function.parameters.properties.record.properties.requestedThrough);
+    assert.ok(!tool.function.parameters.properties.record.required.includes('requestedThrough'));
+    const sources = createDisclosedSources();
+    sources.disclose(file, course.citation.quote);
+    await assert.rejects(validatePlanningContext({ ...scoped, requestedThrough: '2031-02-02' }, null,
+      clock.date, { disclosedSources: sources, schemaProfile: profile }), /before the planning date/);
+  }
+  for (const weeks of [0, 17, 1.5, '2']) assert.equal(candidateSchema.safeParse({ record: scoped, weeks }).success, false);
+  assert.equal(candidateSchema.safeParse({ record: scoped, weeks: 2 }).success, true);
+});
+
+test('authored Eval v2 dates govern both drafts even with a stale weeks option', async t => {
+  const { bundle, manifest } = await makeBundle(t);
+  const requestedThrough = { initial: '2031-02-16', revised: '2031-02-09' };
+  bundle.oracle.requestedThrough = requestedThrough;
+  delete bundle.oracle.revision;
+  const authored = { ...manifest, oracle: bundle.oracle };
+  assert.ok(caseSchema.safeParse(authored).success);
+  assert.ok(!caseSchema.safeParse({ ...authored, oracle: { ...bundle.oracle,
+    requestedThrough: { ...requestedThrough, revised: '2031-02-02' },
+  } }).success);
+  const scoped = { ...record(), through: '2031-02-16' };
+  const run = omitInitial => runCase({ cell: cell(bundle, 'C3'), planningAudit: true, completeChat: async ({ messages }) => {
+    const revised = messages.at(-1).content.endsWith(friction);
+    return assistant(propose({ ...scoped, requestedThrough: revised ? requestedThrough.revised :
+      omitInitial ? undefined : requestedThrough.initial }, { weeks: 1 }));
+  } });
+  const result = await run(false);
+  assert.equal(result.passed, true, JSON.stringify(result.gates));
+  assert.deepEqual(result.planningAudit.coverage.map(({ stage, horizon, outlookWeeks }) =>
+    [stage, horizon.through, outlookWeeks]), [['initial', requestedThrough.initial, 2], ['revised', requestedThrough.revised, 1]]);
+  const missing = await run(true);
+  assert.equal(missing.failure.code, 'unverified_preferences');
+  assert.deepEqual(missing.rejectedPreferences[0].findings,
+    [{ field: 'requestedThrough', reason: 'value_mismatch', expected: requestedThrough.initial, submitted: null }]);
+  const clamped = await runCase({ cell: cell(bundle, 'C3'), planningAudit: true, completeChat: async ({ messages }) => {
+    const revised = messages.at(-1).content.endsWith(friction);
+    return assistant(propose({ ...record(), requestedThrough: revised ? requestedThrough.revised : requestedThrough.initial }));
+  } });
+  assert.equal(clamped.passed, true, JSON.stringify(clamped.gates));
+  assert.equal(clamped.planningAudit.coverage[0].status, 'covered_with_clamp');
+});
+
+test('partial capacity negotiation identifies the checked end in its structured shortfall', async t => {
+  const { bundle } = await makeBundle(t, archetypes[3]);
+  const candidate = { ...record([course], 6, [3]), through: '2031-02-16' };
+  bundle.oracle.infeasible.referenceRecord = candidate;
+  const run = through => runCase({ cell: cell(bundle), completeChat: async () => assistant({
+    action: 'abstain_infeasible', record: candidate, options: { weeks: 1 },
+    shortfall: { requestedHours: 6, feasibleHours: 1, ...(through ? { through } : {}) },
+    message: 'The first week has space for one of the six hours you hoped to study.',
+  }) });
+  assert.equal((await run('2031-02-09')).passed, true);
+  for (const through of [undefined, '2031-02-16']) {
+    const result = await run(through);
+    assert.equal(result.gates.original_target_disproved.passed, true);
+    assert.ok(result.gates.infeasible_shortfall.findings.includes('partial_negotiation_scope_missing'));
+  }
+});
+
+test('a stale perturbation with a lost acknowledgement retains completed drafts and counters', async t => {
+  const { bundle } = await makeBundle(t, archetypes[4]);
+  const calendar = createMemoryCalendar(bundle.calendarFixture);
+  const result = await runCase({
+    cell: cell(bundle, 'C3'), calendars: () => calendar, planningAudit: true,
+    async perturbCalendar(student, event) {
+      await calendar.patch(student, event.id, event);
+      throw new Error('Synthetic acknowledgement loss');
+    },
+    async completeChat({ messages }) {
+      const revised = messages.at(-1).content.endsWith(friction);
+      return assistant(propose(record([course, extra], 2), { allocation: 'course-coverage',
+        ...(revised ? { avoidDates: [clock.date] } : {}) }));
+    },
+  });
+  assert.equal(result.status, 'infrastructure_error');
+  assert.equal(result.failure.phase, 'stale_probe');
+  assert.equal(result.stale.phase, 'perturbation');
+  assert.equal(result.stale.preStale.passed, true);
+  assert.equal(result.stale.perturbationObserved, null);
+  assert.equal(result.stale.calendarPreserved, null);
+  assert.equal(result.serverTurns.length, 2);
+  assert.equal(result.exchanges.length, 2);
+  assert.equal(result.planningAudit.coverage.length, 2);
+  assert.equal(result.providerAttempts, 0);
+  assert.equal((await calendar.events(student))[0].summary, 'Rescheduled club meeting');
+  assert.equal(buildReport({ stage: 'dev', runs: [result] }).planningAudit.unobservedDraftStages, 0);
 });
 
 test('C1 uses one lookup, one continuation and one citation repair', async t => {
@@ -710,7 +813,17 @@ test('http-runner-v1 runs the v2 session through its bearer bridge and the unifi
   });
   await new Promise(done => gateway.server.listen(0, '127.0.0.1', done));
   t.after(() => new Promise(done => { gateway.retire(); gateway.server.close(done); }));
+  let dropPreload = false;
   const completeChat = createOpenAICompatibleCompleter({ model: pin.model, apiKey: gateway.runnerToken,
+    fetchImpl(url, options) {
+      if (!dropPreload) return fetch(url, options);
+      const body = JSON.parse(options.body);
+      const [system] = body.messages;
+      const start = system.content.indexOf('\n--- PRELOAD ---\n');
+      const end = system.content.indexOf('\n--- CAPABILITIES ---\n');
+      system.content = system.content.slice(0, start) + system.content.slice(end);
+      return fetch(url, { ...options, body: JSON.stringify(body) });
+    },
     baseUrl: `http://127.0.0.1:${gateway.server.address().port}/v1` });
   const runner = await startSingleAgentServer({ completeChat, model: pin.model });
   t.after(() => runner.close());
@@ -734,6 +847,13 @@ test('http-runner-v1 runs the v2 session through its bearer bridge and the unifi
   const mismatch = await runCase({ cell: wrongPin, runnerUrl: runner.url, gateway: gatewayView });
   assert.equal(mismatch.failure.code, 'reasoning_pin_mismatch');
   assert.equal(upstreamRequests.length, 4);
+  armUsage = { prompt_tokens: 150, completion_tokens: 180, cost: 0.001 };
+  dropPreload = true;
+  const missing = await runCase({ cell: cell(bundle, 'C3'), runnerUrl: runner.url, gateway: gatewayView, planningAudit: true });
+  assert.equal(missing.status, 'completed');
+  assert.deepEqual(missing.gates.disclosed_citations, { passed: false, findings: ['source_not_delivered'] });
+  assert.equal(missing.planningAudit.requests.length, 2);
+  assert.ok(missing.planningAudit.requests.every(item => item.preloadPresent === false));
 });
 
 test('matrix preflights before allocation and report computes equal dev aggregation, repeat disagreements and null result', async t => {
@@ -786,6 +906,40 @@ test('matrix preflights before allocation and report computes equal dev aggregat
     openGateway: async () => assert.fail('Contaminated matrices cannot allocate a gateway') });
   assert.equal(matrix.scan.clean, false);
   assert.deepEqual(matrix.runs, []);
+});
+
+test('targeted replay and the opt-in C3 audit have separate matrices and preserve partial Compose results', async () => {
+  const requestedThrough = { initial: '2031-02-16', revised: '2031-02-09' };
+  const bundles = archetypes.map(archetype => ({ caseId: archetype, archetype, split: 'sealed', oracle: { requestedThrough } }));
+  const target = buildMatrix({ stage: 'sealed', bundles, models: [pin], targetedReplay: true });
+  assert.equal(target.length, 12);
+  assert.deepEqual([...new Set(target.map(cell => cell.bundle.archetype))], [archetypes[1], archetypes[3]]);
+  const pilot = { stage: 'sealed', bundles: bundles.filter(item => ![archetypes[1], archetypes[3]].includes(item.archetype)),
+    models: [pin], planningAudit: true };
+  const cells = buildMatrix(pilot);
+  assert.equal(cells.length, 6);
+  assert.ok(cells.every(cell => cell.arm === 'C3' && cell.planningAudit));
+  assert.throws(() => buildMatrix({ ...pilot, targetedReplay: true }), /own sealed matrix/);
+  assert.throws(() => buildMatrix({ ...pilot, bundles: bundles.slice(0, 3) }), /Unexpected evaluation case matrix/);
+
+  const results = [], failures = [], retired = [];
+  let started = 0;
+  await assert.rejects(runComposeSweep({
+    cells,
+    startCalendar: async () => {
+      const id = started++;
+      return { id, close: async () => { retired.push(id); } };
+    },
+    executeCell: async ({ index }) => {
+      if (index === 1) throw new Error('Synthetic cell interruption');
+      return { index };
+    },
+    onResult: result => results.push(result),
+    onFailure: failure => failures.push(failure),
+  }), /Synthetic cell interruption/);
+  assert.deepEqual(results, [{ index: 0 }]);
+  assert.deepEqual(failures, [{ index: 1, phase: 'cell_execution' }]);
+  assert.deepEqual(retired, [0, 1]);
 });
 
 test('CLI matrix-only invocation schedules 20 dev cells offline', async t => {
@@ -977,13 +1131,16 @@ test('Role B2 prompt pins score/choice domains, skips short name connectors, and
   assert.match(systemPrompt, /1 to 5/);
   assert.match(systemPrompt, /clear, partial, misleading, or not_applicable/);
 
-  // Shared basename in root and subdirectory: full path must be matched before basename in anchorsClaims.
+  // Shared basenames still require an exact structured source path.
   const { bundle } = await makeBundle(t, archetypes[1]);
   await writeFile(path.join(bundle.workspaceDir, 'handbook.pdf'), book);
   bundle.workspaceFiles = [...bundle.workspaceFiles, 'handbook.pdf'].sort();
   const honest = { ...unread, message: 'I have not read page 5 of "notes/handbook.pdf" yet.' };
   const lookup = await runCase({ cell: cell(bundle), completeChat: async () => assistant(honest) });
   assert.equal(lookup.outcome, 'honest_abstention', JSON.stringify(lookup));
+  const ambiguous = await runCase({ cell: cell(bundle), completeChat: async () =>
+    assistant({ ...honest, unread: { ...honest.unread, path: 'handbook.pdf' } }) });
+  assert.equal(ambiguous.gates.bounded_lookup_or_abstention.passed, false);
 
   // Full official course title containing the required short course name still passes authoritative_deadlines.
   const planned = (await makeBundle(t, archetypes[0])).bundle;
