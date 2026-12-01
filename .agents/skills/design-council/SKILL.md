@@ -17,7 +17,9 @@ or score-driven PR approvals (`council`).
 The goal is **not** forced consensus or `/10` scores. The goal is to surface blind
 spots, catch experimental leakage/overfitting early, sharpen disagreements into
 falsifiable tests or explicit product decisions, and prepare a cleaner grilling
-session with the user.
+session with the user. It composes upstream of `codex-control-tower` (before
+risky builds/evals) and `agent-work-audit` (when an audit uncovers contested
+architecture or experimental validity tradeoffs).
 
 ---
 

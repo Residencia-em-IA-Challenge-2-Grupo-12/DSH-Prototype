@@ -5,15 +5,25 @@ description: >-
   solo build with an optional single mid-slice Contract Checkpoint on complex
   slices, followed by a fresh uncontaminated cross-family review loop
   (Sol-Loop / Inverse Sol-Loop) with Sonnet 5.5 default and clear quota-fallback
-  rules. Use when implementing non-trivial PR slices or running pre-PR audits.
+  rules. Recommended and proactively suggested before non-trivial PRs, contract
+  changes, or paid experiment runs; trivial localized edits or pure docs do not
+  require it unless requested.
 ---
 
 # Cross-Family Implementation & Review Loop
 
-A structured, quota-aware workflow for shipping clean PR slices across model
-families (Codex / OpenAI, Gemini Neon, Claude Sonnet) **without** letting direct
-peer-to-peer chatter create authority drift, double quota burn, or shared blind
-spots.
+A structured, quota-aware workflow for hardening and reviewing PR slices across
+model families (Codex / OpenAI, Gemini Neon, Claude Sonnet) **without** letting
+direct peer-to-peer chatter create authority drift, double quota burn, or shared
+blind spots.
+
+> **When to apply vs. suggest:** Trivial edits (`<30` lines), straightforward
+> fixes, and pure documentation updates do not require this loop unless the
+> user asks for it. For non-trivial engineering slices, core contract changes, or
+> pre-paid-run checks, proactively recommend running this loop (and explain why)
+> when orchestrating via `codex-control-tower`, after `design-council` locks
+> architecture, or when finishing a Gemini-authored build. Once invoked, its
+> cross-family review invariants apply strictly.
 
 ---
 
