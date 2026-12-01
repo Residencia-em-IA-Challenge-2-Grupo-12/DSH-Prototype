@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +23,8 @@ from scoring import score, source_slice
 from spend import Ledger
 
 PT_CASE = "pt-ementa-tabela-2p"
+PT_AMENDMENT = "pt-ementa-retificacao-3p"
+EN_PROSE = "en-syllabus-prose-4p"
 NO_TIME = "pt-ementa-sem-hora-2p"
 NEGATIVE = "neg-pt-ementa-sem-prazos"
 FIELDS = {"course_name", "assessment_name", "due_date", "due_time", "evidence_quote"}
@@ -69,7 +72,9 @@ class CorpusTests(OfflineTest):
                     self.assertEqual(document.pages, int(case[-2]))
                     self.assertIn(expected.course_name, document.text)
                     self.assertIn(expected.assessment_name, document.text)
-                    self.assertIn(expected.printed_deadline, document.text.split("\f")[expected.page - 1])
+                    page = document.text.split("\f")[expected.page - 1]
+                    self.assertIn(expected.printed_deadline, " ".join(page.split()))
+                    self.assertNotRegex(document.text, r"(?im)^(?:Course|Disciplina|Assessment|Avaliação):")
         self.assertIn("Relatório de Replicação", self.document().text)
         self.assertIn("às 18h30", self.document().text)
         self.assertIn("Práticas de Observação", self.document(NEGATIVE).text)
@@ -114,6 +119,8 @@ class ProviderTests(OfflineTest):
                         self.assertEqual(set(definition), {"type", "nullable", "instructions"})
                         self.assertEqual(definition["type"], providers.FIELD_TYPES[field])
                         self.assertIs(definition["nullable"], True)
+                        self.assertLess(len(definition["instructions"].encode("utf-8")), 256)
+                        self.assertIn("senão null", definition["instructions"])
                     input_key = "state" if arm.media == "text" else "documents"
                     self.assertEqual(set(body), {"model", "options", "fields", input_key})
                     if input_key == "state":
@@ -185,6 +192,47 @@ class ProviderTests(OfflineTest):
         with self.assertRaisesRegex(EvaluationError, "outside the nullable string schema"):
             providers.parse(arm, response, None)
 
+    def test_cloudflare_unsuccessful_envelope_keeps_codes_and_scrubs_secrets(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {"success": False, "errors": [
+            {"code": 10000, "message": "Account test-account is unavailable", "headers": {"x-key": "private-value"}},
+            {"code": 400, "message": "Invalid field\nAuthorization: Bearer another-private-value"},
+        ]}
+        with patch("providers.requests.post", return_value=response):
+            with self.assertRaises(EvaluationError) as error:
+                providers.post(providers.ARMS["clairic_flash_text"], self.document(), CF_ENV)
+        detail = str(error.exception)
+        self.assertIn("[10000] Account [redacted] is unavailable", detail)
+        self.assertIn("[400] Invalid field", detail)
+        for secret in ("test-account", "Authorization", "Bearer", "private-value"):
+            self.assertNotIn(secret, detail)
+
+    def test_http_error_preserves_diagnostic_and_status_with_bounded_sanitized_details(self):
+        response = Mock(status_code=429)
+        response.json.return_value = {"error": {
+            "code": 429,
+            "message": "Rate limit exceeded at https%3A%2F%2Fprovider.test%2Fpath%3Fkey%3Dprivate-url-value",
+            "metadata": {"secret": "private-metadata"},
+        }}
+        arm = providers.ARMS["gpt6_luna_text"]
+        document = self.document()
+        env = {"OPENROUTER_API_KEY": "luna-token"}
+        with patch("providers.requests.post", return_value=response):
+            with self.assertRaisesRegex(EvaluationError, r"HTTP 429.*\[429\] Rate limit exceeded") as error:
+                providers.post(arm, document, env)
+            for secret in ("provider.test", "private-url-value", "private-metadata"):
+                self.assertNotIn(secret, str(error.exception))
+
+            response.json.return_value = {"error": "Invalid field " + "details " * 80}
+            with self.assertRaisesRegex(EvaluationError, "Invalid field") as error:
+                providers.post(arm, document, env)
+            self.assertEqual(len(str(error.exception)), 240)
+
+            response.json.side_effect = ValueError("offline body with a secret")
+            with self.assertRaisesRegex(EvaluationError, r"HTTP 429") as error:
+                providers.post(arm, document, env)
+            self.assertNotIn("secret", str(error.exception))
+
 
 class ScoringTests(OfflineTest):
     def test_verbatim_quote_and_spans_do_not_rescue_null_typed_values(self):
@@ -207,13 +255,15 @@ class ScoringTests(OfflineTest):
         self.assertTrue(grounding["operative_quote"])
         self.assertTrue(grounding["evidence_span_exact"])
         self.assertEqual(grounding["span_text"]["due_time"], quote)
-        self.assertFalse(result["correctly_grounded"])
+        self.assertFalse(result["deadline_grounded"])
+        self.assertFalse(result["strict_all_fields_grounded"])
         answers["due_date"]["value"] = oracle.due_date
         answers["due_time"]["value"] = oracle.due_time
         answers["evidence_quote"]["value"] = quote.replace("às", "as")
         result = score(document, arm, answers, text)
         self.assertEqual(result["raw_typed_exact"], {"due_date": True, "due_time": True})
         self.assertFalse(result["verbatim_grounding"]["quote_verbatim"])
+        self.assertFalse(result["verbatim_grounding"]["quote_normalized"])
         self.assertFalse(result["verbatim_grounding"]["evidence_span_exact"])
 
     def test_native_grounding_uses_returned_state_and_text_arm_uses_original_source(self):
@@ -227,9 +277,64 @@ class ScoringTests(OfflineTest):
         text = score(document, providers.ARMS["clairic_flash_text"], answers, returned)
         self.assertTrue(native["verbatim_grounding"]["operative_quote"])
         self.assertFalse(text["verbatim_grounding"]["quote_verbatim"])
+        self.assertTrue(text["verbatim_grounding"]["evidence_span_exact"])
         self.assertEqual(source_slice({"span": [start, len(returned)]}, returned), quote)
         for span in ([True, 5], [-1, 5], [0, len(returned) + 1], [3, 3], None):
             self.assertIsNone(source_slice({"span": span}, returned))
+
+    def test_native_fallback_normalizes_line_breaks_without_fabricating_spans(self):
+        document = self.document(PT_AMENDMENT)
+        oracle = EXPECTED[PT_AMENDMENT]
+        quote = oracle.printed_deadline
+        self.assertNotIn(quote, document.text)  # The PDF breaks the printed deadline across two lines.
+        start = document.text.index(quote.split()[0])
+        answers = {field: {"value": None} for field in FIELDS}
+        answers["evidence_quote"] = {"value": quote, "span": [start, start + len(quote)]}
+        arm = providers.ARMS["clairic_flash_pdf"]
+        for state in (None, "", "\n "):
+            with self.subTest(state=state):
+                metrics = score(document, arm, answers, state)["verbatim_grounding"]
+                self.assertFalse(metrics["quote_verbatim"])
+                self.assertTrue(metrics["quote_normalized"])
+                self.assertTrue(metrics["operative_quote"])
+                self.assertFalse(metrics["evidence_span_exact"])
+                self.assertIsNone(metrics["span_text"]["evidence_quote"])
+
+        metrics = score(document, arm, answers, "Earlier deadline only")["verbatim_grounding"]
+        self.assertFalse(metrics["quote_normalized"])
+        self.assertFalse(metrics["operative_quote"])
+
+    def test_only_raw_zero_second_time_is_equivalent_and_names_are_scored_separately(self):
+        document = self.document("en-syllabus-table-2p")
+        oracle = EXPECTED[document.case]
+        quote = oracle.printed_deadline
+        answers = {
+            "course_name": {"value": None}, "assessment_name": {"value": oracle.assessment_name},
+            "due_date": {"value": oracle.due_date}, "evidence_quote": {"value": quote},
+        }
+        arm = providers.ARMS["clairic_flash_pdf"]
+        for raw, matches in (("23:59", True), ("23:59:00", True), ("23:59:01", False),
+                             ("23:59:00.000", False), ("23:59Z", False), (" 23:59", False), (None, False)):
+            with self.subTest(raw=raw):
+                answers["due_time"] = {"value": raw, "guess": "23:59", "span": [0, 5]}
+                result = score(document, arm, answers, "23:59\n" + quote)
+                self.assertEqual(result["raw_typed_exact"]["due_time"], matches)
+                self.assertEqual(result["deadline_grounded"], matches)
+                self.assertFalse(result["strict_all_fields_grounded"])
+                self.assertEqual(answers["due_time"]["value"], raw)
+
+    def test_operative_quote_checks_the_oracle_page_when_using_poppler_text(self):
+        document = self.document()
+        quote = EXPECTED[PT_CASE].printed_deadline
+        answers = {field: {"value": None} for field in FIELDS}
+        answers["evidence_quote"] = {"value": quote}
+        # Keep the quote in the document while moving it away from the expected page.
+        first, second, footer = document.text.split("\f")
+        reordered = replace(document, text="\f".join((second, first, footer)))
+        for name in ("clairic_flash_text", "clairic_flash_pdf"):
+            result = score(reordered, providers.ARMS[name], answers, None)["verbatim_grounding"]
+            self.assertTrue(result["quote_normalized"])
+            self.assertFalse(result["operative_quote"])
 
     def test_abstention_tracks_literal_null_and_probability_independently(self):
         answers = {field: {"value": None} for field in FIELDS}
@@ -252,25 +357,36 @@ class RunnerTests(OfflineTest):
         self.assertIn("60 planned evaluations", stdout)
         plan = self.artifact("dry-run.json")
         self.assertTrue(plan["budget_fits"])
-        self.assertLess(Decimal(plan["estimated_usd"]), Decimal("0.15"))
+        self.assertLess(Decimal(plan["estimated_usd"]), Decimal("0.12"))
         self.assertEqual(set(plan["arms"]), set(providers.ARMS))
         for arm in plan["arms"].values():
             self.assertEqual(set(arm["estimated_case_usd"]), set(EXPECTED))
         self.assertFalse((self.out / "spend-ledger.json").exists())
 
     def test_baseline_reports_grounding_abstention_latency_and_zero_cost(self):
-        self.assertEqual(self.cli("--arm", "poppler_rules")[0], 0)
+        status, stdout, _ = self.cli("--arm", "poppler_rules")
+        self.assertEqual(status, 0)
+        self.assertIn("1/6 deadlines grounded, 0/6 strict all-fields grounded", stdout)
         result = self.artifact("report.json")["arms"]["poppler_rules"]
         summary = result["summary"]
-        self.assertEqual(summary["correctly_grounded"], {"count": 6, "observed": 6})
-        self.assertEqual(summary["abstention"]["negative_case_false_positive_rate"], 0)
+        self.assertEqual(summary["deadline_grounded"], {"count": 1, "observed": 6})
+        self.assertEqual(summary["strict_all_fields_grounded"], {"count": 0, "observed": 6})
+        self.assertEqual(summary["abstention"]["negative_case_false_positive_rate"], 0.75)
         self.assertEqual(summary["abstention"]["positive_missing_due_time"]["raw_value_null"]["count"], 1)
+        self.assertEqual(summary["verbatim_grounding"]["quote_normalized"], {"count": 3, "observed": 6})
         self.assertEqual(summary["truncated"], {"count": 0, "observed": 10})
         self.assertEqual(summary["served_models"], ["poppler_rules"])
         self.assertEqual(set(summary["latency_ms"]), {"p50", "mean"})
         self.assertEqual(summary["usage"]["passes"], {"total": 0, "observed": 10})
         self.assertEqual(summary["total_cost_usd"], "0")
-        self.assertEqual(summary["cost_per_correctly_grounded_usd"], "0")
+        self.assertEqual(summary["cost_per_deadline_grounded_usd"], "0")
+        self.assertIsNone(summary["cost_per_strict_all_fields_grounded_usd"])
+        raw = {row["case"]: row["raw_values"] for row in result["results"]}
+        self.assertIsNone(raw[PT_CASE]["due_date"])
+        self.assertIsNone(raw[EN_PROSE]["due_date"])
+        self.assertEqual(raw[PT_AMENDMENT]["due_date"], "2026-11-20")
+        self.assertEqual(raw["en-syllabus-amendment-3p"]["due_date"], "2026-11-18")
+        self.assertEqual(raw["neg-en-library-receipt"]["due_date"], "2026-12-14")
 
     def test_generation_and_custom_path_do_not_infer_labels(self):
         self.assertEqual(self.cli("--generate-fixtures")[0], 0)
@@ -278,12 +394,12 @@ class RunnerTests(OfflineTest):
         self.assertEqual(len(list(paths.glob("*.pdf"))), 10)
         custom_dir = self.root / "another folder"
         custom_dir.mkdir()
-        self.assertEqual(self.cli("--pdf", custom_dir / ".." / "output" / "fixtures" / f"{PT_CASE}.pdf")[0], 0)
+        self.assertEqual(self.cli("--pdf", custom_dir / ".." / "output" / "fixtures" / f"{NO_TIME}.pdf")[0], 0)
         report = self.artifact("report.json")
         self.assertEqual(report["oracle"], {})
         item, = report["arms"]["poppler_rules"]["results"]
         self.assertEqual(item["score"]["kind"], "unlabeled")
-        self.assertEqual(item["raw_values"]["due_date"], EXPECTED[PT_CASE].due_date)
+        self.assertEqual(item["raw_values"]["due_date"], EXPECTED[NO_TIME].due_date)
 
     def test_refuses_git_directories_parent_traversal_and_artifact_symlinks(self):
         git = self.root / ".git"
@@ -327,6 +443,7 @@ class RunnerTests(OfflineTest):
         values = {field: getattr(oracle, field) for field in FIELDS - {"evidence_quote"}}
         values["evidence_quote"] = quote
         answers = {field: {"value": value} for field, value in values.items()}
+        answers["due_time"]["value"] = f"{oracle.due_time}:00"
         answers["evidence_quote"].update(span=[start, start + len(quote)], confidence=0.99, complete=True)
 
         def mock_request(url, **request):
@@ -353,21 +470,50 @@ class RunnerTests(OfflineTest):
         for name, arm in report["arms"].items():
             with self.subTest(arm=name):
                 record, = arm["results"]
-                self.assertEqual(record["raw_values"]["due_date"], oracle.due_date)
-                self.assertEqual(arm["summary"]["correctly_grounded"], {"count": 1, "observed": 1})
+                expected_count = 0 if name == "poppler_rules" else 1
+                for metric in ("deadline_grounded", "strict_all_fields_grounded"):
+                    self.assertEqual(arm["summary"][metric], {"count": expected_count, "observed": 1})
+                if expected_count:
+                    self.assertEqual(record["raw_values"]["due_date"], oracle.due_date)
+                    self.assertEqual(arm["summary"]["cost_per_deadline_grounded_usd"], record["cost_usd"])
                 if providers.ARMS[name].cloudflare:
+                    self.assertEqual(record["raw_values"]["due_time"], f"{oracle.due_time}:00")
                     self.assertEqual(record["raw_response"]["answers"], answers)
                     self.assertTrue(record["score"]["verbatim_grounding"]["evidence_span_exact"])
         self.assertEqual(Ledger(self.out).total, Decimal("0.00168"))
 
+    def test_unsuccessful_provider_response_records_only_sanitized_error(self):
+        response = Mock(status_code=401)
+        response.json.return_value = {"success": False, "errors": [
+            {"code": 10000, "message": "Authentication failed", "headers": {"Authorization": "Bearer offline-token"}},
+            {"message": "Rejected offline-token for test-account"},
+        ]}
+        with patch.dict(os.environ, CF_ENV), patch("providers.requests.post", return_value=response):
+            status, _, stderr = self.cli("--arm", "clairic_flash_text", "--cases", PT_CASE)
+        self.assertEqual((status, stderr), (1, ""))
+        report = self.artifact("report.json")
+        arm = report["arms"]["clairic_flash_text"]
+        record, = arm["results"]
+        self.assertEqual(record["status"], "error")
+        self.assertIsNone(record["raw_response"])
+        self.assertIn("[10000] Authentication failed", record["error"])
+        self.assertIn("Rejected [redacted] for [redacted]", record["error"])
+        self.assertLessEqual(len(record["error"]), 240)
+        self.assertEqual(arm["summary"]["unknown_cost_attempts"], 1)
+        for secret in ("offline-token", "test-account", "Authorization", "Bearer"):
+            self.assertNotIn(secret, json.dumps(report))
+
     def test_running_budget_records_billed_invalid_response_and_blocks_later_calls(self):
         response = {"model": "served-clairic", "truncated": True, "usage": {"input_tokens": 40000, "passes": 2}}
+        charge = Decimal("0.004")
+        next_estimate = providers.estimated_charge(providers.ARMS["clairic_flash_text"], self.document(NEGATIVE))
+        budget = charge + next_estimate / 2
         with patch.dict(os.environ, CF_ENV), patch("run.post", return_value=response) as post:
             status, _, _ = self.cli("--arm", "clairic_flash_text", "--cases", f"{PT_CASE},{NEGATIVE}",
-                                    "--budget-usd", "0.0045")
+                                    "--budget-usd", budget)
         self.assertEqual(status, 1)
         post.assert_called_once()
-        self.assertEqual(Ledger(self.out).total, Decimal("0.004"))
+        self.assertEqual(Ledger(self.out).total, charge)
         arm = self.artifact("report.json")["arms"]["clairic_flash_text"]
         first, second = arm["results"]
         self.assertEqual(first["raw_response"], response)

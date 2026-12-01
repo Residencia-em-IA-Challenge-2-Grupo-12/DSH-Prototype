@@ -17,12 +17,7 @@ DATE = re.compile(
     re.IGNORECASE,
 )
 TIME = re.compile(r"\b(\d{1,2})[:h](\d{2})(?:\s*([AP]M))?\b", re.IGNORECASE)
-COURSE = re.compile(r"^(?:Course|Disciplina):\s*(.+)$", re.IGNORECASE | re.MULTILINE)
-ASSESSMENT = re.compile(r"^(?:Assessment|Avaliação):\s*(.+)$", re.IGNORECASE)
-DEADLINE = re.compile(r"\b(?:submission|upload) deadline\b|\bprazo (?:\w+ )?de entrega\b", re.IGNORECASE)
-SYLLABUS = re.compile(r"\bcourse syllabus\b|\bementa da disciplina\b", re.IGNORECASE)
-REVISION = re.compile(r"^\s*(?:official addendum|retificação)\s*$", re.IGNORECASE | re.MULTILINE)
-PROVISIONAL = re.compile(r"\btentative\b|\bprovisório\b", re.IGNORECASE)
+DEADLINE = re.compile(r"\b(?:deadline|due|no later than|prazo|até|data limite)\b", re.IGNORECASE)
 
 
 def printed_date(line):
@@ -55,33 +50,13 @@ def printed_time(line):
 
 
 def extract(source):
-    empty = dict.fromkeys(("course_name", "assessment_name", "due_date", "due_time", "evidence_quote"))
-    if not SYLLABUS.search(source):
-        return empty
-    course = COURSE.search(source)
-    assessment = None
-    candidates = []
-    for page in source.split("\f"):
-        revised = bool(REVISION.search(page))
-        for physical_line in page.splitlines():
-            line = physical_line.strip()
-            label = ASSESSMENT.match(line)
-            if label:
-                assessment = re.split(r"\s{2,}", label[1], maxsplit=1)[0]
-            if PROVISIONAL.search(line) or not (label or DEADLINE.search(line)):
-                continue
-            due = printed_date(line)
-            if due and assessment:
-                candidates.append((revised, assessment, due, printed_time(line), line))
-
-    preferred = [candidate for candidate in candidates if candidate[0]] or candidates
-    if len({candidate[1:4] for candidate in preferred}) != 1:
-        return empty
-    _, assessment, due, time, evidence = preferred[0]
-    return {
-        "course_name": course[1].strip() if course else None,
-        "assessment_name": assessment,
-        "due_date": due,
-        "due_time": time,
-        "evidence_quote": evidence,
-    }
+    """Return the first physical line with both a deadline cue and a date."""
+    values = dict.fromkeys(("course_name", "assessment_name", "due_date", "due_time", "evidence_quote"))
+    for line in source.splitlines():
+        if not DEADLINE.search(line):
+            continue
+        due = printed_date(line)
+        if due is not None:
+            values.update(due_date=due, due_time=printed_time(line), evidence_quote=line.strip())
+            break
+    return values

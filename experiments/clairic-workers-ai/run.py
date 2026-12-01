@@ -199,10 +199,12 @@ def run(args, out_dir):
         summary = summarize(records, cost)
         report["arms"][name].update(results=records, summary=summary)
         failed |= bool(summary["errors"] or summary["skipped_budget"])
-        grounded = summary["correctly_grounded"]
+        deadline = summary["deadline_grounded"]
+        strict = summary["strict_all_fields_grounded"]
         cost_note = f" ({summary['unknown_cost_attempts']} unknown)" if summary["unknown_cost_attempts"] else ""
         print(f"{name}: {summary['scored']}/{summary['scheduled']} scored, "
-              f"{grounded['count']}/{grounded['observed']} correctly grounded, "
+              f"{deadline['count']}/{deadline['observed']} deadlines grounded, "
+              f"{strict['count']}/{strict['observed']} strict all-fields grounded, "
               f"{summary['errors']} errors, {summary['skipped_budget']} budget skips, cost ${cost}{cost_note}")
     report["ledger_end_usd"] = str(ledger.total)
     write_json(report_path, report)

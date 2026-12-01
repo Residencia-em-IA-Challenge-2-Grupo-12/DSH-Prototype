@@ -1,6 +1,6 @@
 # Clairic syllabus extraction benchmark
 
-Stage 3.1 measures whether the same syllabus deadline can be extracted as typed values, supported by a verbatim quote, and left null when absent. The corpus contains six synthetic English and Brazilian Portuguese syllabi and four negative documents. The positives include calendars, prose, superseded deadlines, and a dated assessment without a time. The negatives include an event flyer, a library return receipt, a Portuguese registration notice, and a syllabus with dates still to be announced. [Issue #84](https://github.com/Residencia-em-IA-Challenge-2-Grupo-12/DSH-Prototype/issues/84)
+Stage 3.1 measures whether the same syllabus deadline can be extracted as typed values, supported by a source quote, and left null when absent. The corpus contains six synthetic English and Brazilian Portuguese syllabi and four negative documents. The positives vary their headers, assignment descriptions, calendar tables, prose, and amendment notices. One assessment lists a date alone. The negatives include an event flyer, a library return receipt, a Portuguese registration notice, and a syllabus with dates still to be announced. [Issue #84](https://github.com/Residencia-em-IA-Challenge-2-Grupo-12/DSH-Prototype/issues/84)
 
 ## Run locally
 
@@ -17,14 +17,14 @@ python3 experiments/clairic-workers-ai/run.py --arm poppler_rules
 
 | Arm | Source | Model | USD / 1M input, output tokens |
 | --- | --- | --- | --- |
-| `poppler_rules` | Poppler text | Bilingual rules | $0, $0 |
+| `poppler_rules` | Poppler text | Bilingual deadline regex | $0, $0 |
 | `clairic_flash_text` | Poppler text | `@cf/cloudflare/clairic-flash` | $0.10, $0 |
 | `clairic_flash_pdf` | PDF bytes | `@cf/cloudflare/clairic-flash` | $0.10, $0 |
 | `clairic_27b_text` | Poppler text | `@cf/cloudflare/clairic` | $0.24, $0 |
 | `clairic_27b_pdf` | PDF bytes | `@cf/cloudflare/clairic` | $0.24, $0 |
 | `gpt6_luna_text` | Poppler text | `openai/gpt-6-luna` via OpenRouter | $0.10, $0.50 fallback |
 
-Every text arm receives the same UTF-8 `pdftotext -layout -enc UTF-8` output from the same PDF snapshot. Workers AI uses nullable fields and requests `state_text`. Luna uses strict JSON Schema through OpenRouter and uses `usage.cost` when available. Each document's page count and PDF and text SHA-256 hashes appear in the report.
+Every text arm receives the same UTF-8 `pdftotext -layout -enc UTF-8` output from the same PDF snapshot. Workers AI uses nullable fields with short bilingual instructions for each field and requests `state_text`. Luna uses strict JSON Schema through OpenRouter and uses `usage.cost` when available. Each document's page count and PDF and text SHA-256 hashes appear in the report.
 
 ## Credentials and budget
 
@@ -36,11 +36,11 @@ For paid runs, preflight includes `spend-ledger.json` from earlier invocations i
 
 ## Read the report
 
-`report.json` includes the fixture oracle, per-case raw values, full returned Workers AI `result` objects or OpenRouter response bodies, and arm summaries. Summaries include served model IDs, truncation counts, latency p50 and mean, input/output/state/image/schema tokens, passes, total known cost, and cost per correctly grounded positive. Cost per result is reported only when there is at least one correct result and every attempted charge is known. Request errors and skipped calls have separate counts.
+`report.json` includes the fixture oracle, per-case raw values, successful Workers AI `result` objects or OpenRouter response bodies, and arm summaries. Failed HTTP responses and unsuccessful Cloudflare envelopes record a sanitized diagnostic of up to 240 characters, including available provider codes and messages. Summaries include served model IDs, truncation counts, latency p50 and mean, input/output/state/image/schema tokens, passes, and total known cost. Request errors and budget skips have separate counts.
 
-- **Raw typed exact match** compares `due_date` and `due_time` literally against the positive oracle, including a null time where the source supplies none.
-- **Verbatim grounding** checks whether `evidence_quote` occurs unchanged in the corresponding Poppler page for text arms or the returned `state_text` for native PDF arms and contains the operative printed deadline. Returned spans are sliced from `state_text` using zero-based half-open offsets. The evidence span's exact agreement with the quote is reported separately.
-- **Correctly grounded positive** requires the two raw typed matches, exact course and assessment names, and the operative verbatim quote. The quote and spans never fill missing typed values.
+- **Raw typed exact match** compares the returned `value` with the oracle. A raw `due_time` of `23:59:00` matches the expected `23:59`. When the oracle lacks a time, only a literal null matches. The record preserves the raw value, and scoring uses it as the sole source of typed answers.
+- **Quote grounding** reports both `quote_verbatim` and `quote_normalized`. The latter collapses runs of whitespace in the quote and source. `operative_quote` requires a normalized match that contains the oracle's printed deadline. Text arms check the oracle page in Poppler text. Native PDF arms check returned `state_text` and use the Poppler page when that state is missing or blank. `evidence_span_exact` compares the raw quote with the exact `state_text[start:end]` slice using zero-based half-open offsets.
+- **Grounded positives** are counted as `deadline_grounded` when both typed date and time match and the operative quote passes. `strict_all_fields_grounded` also requires exact course and assessment names. The summary reports cost per result for each metric when that metric has at least one success and all attempted charges are known.
 - **Abstention** reports literal `raw_value_null`, observed `p_null >= 0.5`, and false-positive rate per field on the four negatives and separately for `due_time` on the no-time positive. A negative case is a false positive if any raw value is non-null. Missing probabilities are counted as unobserved.
 
-The rules baseline targets the supported bilingual syllabus cues. Its result describes this fixed corpus. Stage 3.1 verification used generated fixtures and mocked responses, so live extraction quality, served model versions, and billed usage remain unobserved.
+The rules baseline takes the first physical line containing a generic bilingual deadline cue and a recognizable date, then extracts any time on that line. It leaves both name fields null. On this corpus it grounds 1/6 deadlines and 0/6 strict all-field records. It misses deadlines in tables and wrapped prose, selects superseded dates, and fires on 3/4 negatives. Offline verification uses generated fixtures and mocked responses. Live extraction quality, served model versions, and billed usage remain unobserved.

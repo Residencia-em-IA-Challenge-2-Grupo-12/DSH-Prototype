@@ -20,6 +20,10 @@ def contains(source, value):
     return isinstance(source, str) and isinstance(value, str) and bool(value) and value in source
 
 
+def normalize_whitespace(value):
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
 def abstention(answer):
     p_null = answer.get("p_null")
     return {
@@ -31,19 +35,20 @@ def abstention(answer):
 def score(document, arm, answers, state_text):
     values = {field: answers[field]["value"] for field in FIELD_TYPES}
     quote = values["evidence_quote"]
-    source = state_text if arm.media == "pdf" else document.text
+    uses_state = arm.media == "pdf" and isinstance(state_text, str) and bool(state_text.strip())
+    grounding_source = state_text if uses_state else document.text
+    normalized_quote = normalize_whitespace(quote)
     span_text = {field: source_slice(answers[field], state_text) for field in FIELD_TYPES}
     span_quote = span_text["evidence_quote"]
     grounding = {
-        "quote_verbatim": contains(source, quote),
+        "quote_verbatim": contains(grounding_source, quote),
+        "quote_normalized": contains(normalize_whitespace(grounding_source), normalized_quote),
         "span_text": span_text,
-        "evidence_span_exact": (
-            contains(source, span_quote) and quote == span_quote if arm.cloudflare else None
-        ),
+        "evidence_span_exact": (span_quote is not None and quote == span_quote) if arm.cloudflare else None,
         "operative_quote": None,
     }
     result = {"kind": "unlabeled", "raw_typed_exact": None, "verbatim_grounding": grounding,
-              "abstention": {}, "correctly_grounded": None}
+              "abstention": {}, "deadline_grounded": None, "strict_all_fields_grounded": None}
     if document.case not in EXPECTED:
         return result
     expected = EXPECTED[document.case]
@@ -53,20 +58,27 @@ def score(document, arm, answers, state_text):
         return result
 
     result["kind"] = "positive"
+    raw_time = values["due_time"]
     result["raw_typed_exact"] = {
-        field: values[field] == getattr(expected, field) for field in ("due_date", "due_time")
+        "due_date": values["due_date"] == expected.due_date,
+        "due_time": (
+            raw_time == expected.due_time
+            or (expected.due_time is not None and raw_time == f"{expected.due_time}:00")
+        ),
     }
-    expected_source = source
-    if arm.media == "text":
-        pages = source.split("\f")
-        expected_source = pages[expected.page - 1] if expected.page <= len(pages) else None
+    quote_on_expected_page = grounding["quote_normalized"]
+    if quote_on_expected_page and not uses_state:
+        pages = grounding_source.split("\f")
+        expected_page = pages[expected.page - 1] if expected.page <= len(pages) else None
+        quote_on_expected_page = contains(normalize_whitespace(expected_page), normalized_quote)
     grounding["operative_quote"] = (
-        contains(expected_source, quote) and expected.printed_deadline in quote
+        quote_on_expected_page and contains(normalized_quote, normalize_whitespace(expected.printed_deadline))
     )
     if expected.due_time is None:
         result["abstention"]["due_time"] = abstention(answers["due_time"])
-    result["correctly_grounded"] = (
-        all(result["raw_typed_exact"].values()) and grounding["operative_quote"]
+    result["deadline_grounded"] = all(result["raw_typed_exact"].values()) and grounding["operative_quote"]
+    result["strict_all_fields_grounded"] = (
+        result["deadline_grounded"]
         and values["course_name"] == expected.course_name
         and values["assessment_name"] == expected.assessment_name
     )
@@ -92,7 +104,8 @@ def summarize(records, total_cost):
     positives = [result for result in scored if result["kind"] == "positive"]
     negatives = [result["abstention"] for result in scored if result["kind"] == "negative"]
     no_time = [result["abstention"]["due_time"] for result in positives if result["abstention"]]
-    correctly_grounded = count_flags(result["correctly_grounded"] for result in positives)
+    deadline_grounded = count_flags(result["deadline_grounded"] for result in positives)
+    strict_all_fields_grounded = count_flags(result["strict_all_fields_grounded"] for result in positives)
     latency = [record["latency_ms"] for record in records if record["latency_ms"] is not None]
     usage = {}
     for field in USAGE_FIELDS:
@@ -110,7 +123,7 @@ def summarize(records, total_cost):
         },
         "verbatim_grounding": {
             metric: count_flags(result["verbatim_grounding"][metric] for result in positives)
-            for metric in ("quote_verbatim", "operative_quote", "evidence_span_exact")
+            for metric in ("quote_verbatim", "quote_normalized", "operative_quote", "evidence_span_exact")
         },
         "abstention": {
             "negative_fields": {
@@ -122,14 +135,19 @@ def summarize(records, total_cost):
             ),
             "positive_missing_due_time": abstention_summary(no_time),
         },
-        "correctly_grounded": correctly_grounded,
+        "deadline_grounded": deadline_grounded,
+        "strict_all_fields_grounded": strict_all_fields_grounded,
         "truncated": count_flags(record["truncated"] for record in records),
         "served_models": sorted({record["served_model"] for record in records if record["served_model"]}),
         "latency_ms": {"p50": median(latency), "mean": mean(latency)} if latency else None,
         "usage": usage,
         "total_cost_usd": str(total_cost),
         "unknown_cost_attempts": unknown_costs,
-        "cost_per_correctly_grounded_usd": (
-            str(total_cost / correctly_grounded["count"]) if correctly_grounded["count"] and not unknown_costs else None
+        "cost_per_deadline_grounded_usd": (
+            str(total_cost / deadline_grounded["count"]) if deadline_grounded["count"] and not unknown_costs else None
+        ),
+        "cost_per_strict_all_fields_grounded_usd": (
+            str(total_cost / strict_all_fields_grounded["count"])
+            if strict_all_fields_grounded["count"] and not unknown_costs else None
         ),
     }

@@ -2,8 +2,10 @@
 
 import base64
 import json
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from urllib.parse import unquote
 
 import requests
 
@@ -28,17 +30,25 @@ POLICY = (
     "ementa ou avaliação com data, devolva null em todos os campos. Use null em campos ausentes."
 )
 INSTRUCTIONS = {
-    "course_name": "Copy the exact course name. Copie o nome exato da disciplina.",
-    "assessment_name": "Copy the exact graded assessment name. Copie o nome exato da avaliação.",
-    "due_date": "Return the printed assessment date (YYYY-MM-DD). Use a data da avaliação (AAAA-MM-DD).",
+    "course_name": (
+        "Copy the exact course title without its code from an official syllabus with a dated graded task, else null. "
+        "Copie o título exato da disciplina sem o código se o plano oficial tiver avaliação com data, senão null."
+    ),
+    "assessment_name": (
+        "Copy the exact graded task name for the current deadline in the official syllabus, else null. "
+        "Copie o nome exato da avaliação com prazo vigente no plano oficial, senão null."
+    ),
+    "due_date": (
+        "Use the explicit current graded deadline (YYYY-MM-DD) in the syllabus, honoring official amendments, else null. "
+        "Use a data explícita vigente da avaliação (AAAA-MM-DD), seguindo alterações oficiais ao plano, senão null."
+    ),
     "due_time": (
-        "Return only a time printed for that deadline (24-hour HH:MM). Never assume midnight. "
-        "Use somente o horário impresso para esse prazo (HH:MM de 24 horas). Não presuma meia-noite."
+        "Format the time printed for the current graded syllabus deadline as 24-hour HH:MM, else null. "
+        "Formate o horário explícito do prazo vigente da avaliação no plano em HH:MM de 24 horas, senão null."
     ),
     "evidence_quote": (
-        "Copy the shortest contiguous passage containing the operative printed date and, if given, "
-        "its time. Preserve exact characters and whitespace. Copie um trecho contínuo com a data e, "
-        "se houver, o horário vigentes. Preserve os caracteres e espaços originais."
+        "Copy the shortest verbatim passage with the current graded syllabus deadline and any printed time, else null. "
+        "Copie o menor trecho literal com a data vigente da avaliação no plano e, se houver, o horário, senão null."
     ),
 }
 CF_FLASH = "clairic-flash"
@@ -73,12 +83,15 @@ ARMS = {
 }
 
 
-def cloudflare_payload(arm, document):
-    fields = {
-        field: {"type": kind, "nullable": True, "instructions": f"{POLICY} {INSTRUCTIONS[field]}"}
+def cloudflare_fields():
+    return {
+        field: {"type": kind, "nullable": True, "instructions": INSTRUCTIONS[field]}
         for field, kind in FIELD_TYPES.items()
     }
-    payload = {"model": arm.model, "fields": fields, "options": {"return_state_text": True}}
+
+
+def cloudflare_payload(arm, document):
+    payload = {"model": arm.model, "fields": cloudflare_fields(), "options": {"return_state_text": True}}
     if arm.media == "text":
         payload["state"] = document.text
     else:
@@ -126,7 +139,7 @@ def estimated_charge(arm, document):
     if arm.cloudflare:
         # Estimate from UTF-8 bytes plus a schema pass and a rendered-page allowance.
         # Provider retries can still exceed this estimate.
-        field_bytes = sum(len((POLICY + value).encode("utf-8")) for value in INSTRUCTIONS.values())
+        field_bytes = len(json.dumps(cloudflare_fields(), ensure_ascii=False).encode("utf-8"))
         prompt = len(document.text.encode("utf-8")) + field_bytes + 512
         if arm.media == "pdf":
             prompt += 4096 * document.pages
@@ -139,6 +152,48 @@ def estimated_charge(arm, document):
 
 CLOUDFLARE_CREDENTIALS = ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN")
 LUNA_CREDENTIALS = ("OPENROUTER_API_KEY",)
+ERROR_LIMIT = 240
+ERROR_SECRET_TAIL = re.compile(
+    r"\b(?:headers?|(?:proxy[-_ ])?authorization|(?:set[-_ ])?cookie|bearer|basic|"
+    r"[\w-]*(?:token|api[-_ ]?key|password|secret)s?|credentials?|(?:x|cf)-[\w-]+)\b.*"
+    r"|\b(?:[\w]+(?:-[\w]+)+|host|referer|origin)['\"]?\s*[:=].*"
+    r"|(?:\b[a-z][a-z0-9+.-]*://|\bwww\.|(?<![\w.-])[\w.-]+\.[a-z]{2,}[/?#]"
+    r"|(?<!\w)/[^\s]*/|[?&][\w.-]+=).*",
+    re.IGNORECASE,
+)
+OPAQUE_CREDENTIAL = re.compile(r"\b(?:sk-[\w-]+|[\w-]{24,})(?:\.[\w-]+)*")
+
+
+def provider_error(summary, body, env):
+    """Keep diagnostic codes and scrub messages before exposing them to the report."""
+    errors = (body.get("errors") or body.get("error")) if isinstance(body, dict) else None
+    entries = errors if isinstance(errors, list) else [errors]
+    credentials = sorted(
+        {env[key] for key in (*CLOUDFLARE_CREDENTIALS, *LUNA_CREDENTIALS) if env.get(key)},
+        key=len, reverse=True,
+    )
+    details = summary
+    for entry in entries:
+        code = entry.get("code") if isinstance(entry, dict) else None
+        message = entry.get("message") if isinstance(entry, dict) else entry
+        if isinstance(message, str):
+            for credential in credentials:
+                message = message.replace(credential, "[redacted]")
+            message = unquote(message).replace(r"\/", "/")
+            for credential in credentials:
+                message = message.replace(credential, "[redacted]")
+            message = " ".join(message.split())
+            message = ERROR_SECRET_TAIL.sub("[redacted]", message, count=1)
+            message = OPAQUE_CREDENTIAL.sub("[redacted]", message)
+        else:
+            message = ""
+        if type(code) is int and 0 <= code < 1_000_000_000:
+            message = f"[{code}] {message}".rstrip()
+        if message:
+            details += f" | {message}"
+        if len(details) >= ERROR_LIMIT:
+            return EvaluationError(details[:ERROR_LIMIT - 1] + "…")
+    return EvaluationError(details)
 
 
 def post(arm, document, env):
@@ -156,14 +211,19 @@ def post(arm, document, env):
             url, json=payload, headers={"Authorization": f"Bearer {token}"},
             timeout=(10, 120), allow_redirects=False,
         )
+    except requests.RequestException:
+        raise EvaluationError("Provider request failed") from None
+    try:
         body = response.json()
-    except (requests.RequestException, ValueError):
-        raise EvaluationError("Provider request failed or returned invalid JSON") from None
-    if not 200 <= response.status_code < 300 or not isinstance(body, dict):
-        raise EvaluationError(f"Provider request failed (HTTP {response.status_code})")
+    except ValueError:
+        body = None
+    if not 200 <= response.status_code < 300:
+        raise provider_error(f"Provider request failed (HTTP {response.status_code})", body, env)
+    if not isinstance(body, dict):
+        raise EvaluationError(f"Provider returned an invalid JSON object (HTTP {response.status_code})")
     if arm.cloudflare:
         if body.get("success") is not True or not isinstance(body.get("result"), dict):
-            raise EvaluationError("Cloudflare did not return a successful result")
+            raise provider_error("Cloudflare did not return a successful result", body, env)
         return body["result"]
     return body
 

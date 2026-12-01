@@ -96,8 +96,8 @@ def pdf(pages):
 
 
 def en_table():
-    intro = Page("HARBOR INSTITUTE  /  CS 342", "Course syllabus", "Autumn 2026 | Section B")
-    intro.line("Course: Reliable Web Services", bold=True)
+    intro = Page("HARBOR INSTITUTE  /  SCHOOL OF COMPUTING", "CS 342 - Reliable Web Services",
+                 "Autumn 2026 | Section B")
     intro.section("What we study",
                   "We diagnose service outages from traces, propose a recovery plan, and defend "
                   "its assumptions in a peer review. Most labs use a three-node teaching cluster.",
@@ -107,13 +107,13 @@ def en_table():
                   "Keep a brief incident log as you go. Submit your own analysis, and credit "
                   "your group for any traces or diagrams it helped produce.")
     schedule = Page("CS 342  /  ASSESSMENT CALENDAR", "Milestones and submission", "Dates shown in campus local time")
-    schedule.paragraph("Only graded submissions in this schedule count toward the final mark. "
-                       "Bring the intake form to the rehearsal if you want written feedback.")
+    schedule.paragraph("The Recovery Portfolio is the graded submission. Bring the intake form "
+                       "to the rehearsal if you want written feedback before handing it in.")
     schedule.table([
-        ("Milestone", "Date and time"),
+        ("Milestone", "Date and time (local)"),
         ("Optional clinic", "Thursday, November 19, 2026 (15:00)"),
         ("Portfolio rehearsal", "Friday, November 27, 2026 (16:00)"),
-        ("Assessment: Recovery Portfolio", "Thursday, December 3, 2026 (23:59)"),
+        ("Recovery Portfolio", "Thursday, December 3, 2026 (23:59)"),
         ("Feedback released", "Friday, December 11, 2026 (12:00)"),
     ])
     schedule.section("Submission format", "Upload one PDF containing the incident timeline, "
@@ -122,15 +122,12 @@ def en_table():
 
 
 def en_amendment():
-    intro = Page("NORTH QUAY COLLEGE  /  INF 218", "Field Methods", "Course syllabus | Fall 2026")
-    intro.line("Course: Digital Field Methods", bold=True)
+    intro = Page("NORTH QUAY COLLEGE", "Digital Field Methods (INF 218)", "Fall 2026 | Module guide")
     intro.section("Coursework",
                   "We evaluate the coverage of a community archive through a small, documented "
                   "sample. The archive visit on Nov 6, 2026 at 10:00 AM is optional.")
-    intro.line("Assessment: Archive Audit", bold=True)
-    intro.line("Tentative submission deadline: Nov 18, 2026 5:00 PM")
-    intro.paragraph("The date on this page was set before archive staff confirmed student access. "
-                    "Changes will be issued as signed addenda to this syllabus.")
+    intro.section("Archive Audit", "The report counts towards the module grade. It is due Nov 18, 2026 at 5:00 PM.",
+                  "Check notices from the department for changes to reading-room hours and coursework dates.")
     brief = Page("INF 218  /  COURSEWORK", "Audit brief", "Use the same sample throughout your report")
     brief.section("Field notes",
                   "Use the reading-room copy of the accession list to draw your sample. "
@@ -140,28 +137,32 @@ def en_amendment():
     brief.section("Feedback window",
                   "Your draft can be discussed on Nov 12, 2026 at 2:00 PM. Bring two questions "
                   "and a copy of your sampling memo. This meeting carries no grade.")
-    addendum = Page("NORTH QUAY COLLEGE  /  INF 218", "Official addendum", "Issued Nov 9, 2026 | Registrar copy")
-    addendum.paragraph("The reading room closes for building work in the week originally "
-                       "scheduled for the audit. This signed addendum supersedes the provisional deadline on page 1.")
-    addendum.line("Archive Audit revised submission deadline: Nov 25, 2026 6:30 PM", bold=True)
-    addendum.section("Approval", "Approved by the department convenor. The rubric and submission "
-                     "channel remain in force. The reading-room orientation moves to Nov 13, 2026 at 9:00 AM.")
+    addendum = Page("NORTH QUAY COLLEGE  /  INF 218", "Schedule Update (Nov 9, 2026)",
+                    "Notice from the department convenor")
+    addendum.paragraph("With the reading room closed for building work, please use the schedule "
+                       "on this page in place of the dates in the module guide.")
+    addendum.table([
+        ("Activity", "New date"),
+        ("Reading-room orientation", "Nov 13, 2026 9:00 AM"),
+        ("Archive Audit", "Nov 25, 2026 6:30 PM"),
+    ])
+    addendum.paragraph("Upload the report through the same link in the module site. The marking "
+                       "criteria in the audit brief still apply.")
     return [intro, brief, addendum]
 
 
 def en_prose():
-    intro = Page("COLLEGE OF THE TIDELANDS  /  POL 306", "Course syllabus", "Semester 2 | Seminar and practical")
-    intro.line("Course: Urban Water Governance", bold=True)
+    intro = Page("COLLEGE OF THE TIDELANDS  /  PUBLIC POLICY", "Urban Water Governance",
+                 "POL 306 | Semester 2 | Seminar and practical")
     intro.section("Purpose",
                   "The seminar follows a municipal drainage decision from its technical "
                   "brief through committee hearings and the first maintenance cycle. "
                   "We read the proposed design alongside the public submissions.",
                   "The first seminar meets on 6 Oct 2026 at 13:30. Bring a marked copy of "
                   "the catchment map. We will agree teams after the mapping exercise.")
-    intro.section("Assessment",
-                  "A single written assessment brings the course material together. "
-                  "Weekly questions prepare you for that assessment and do not receive "
-                  "a separate mark. See the final page for the submission arrangements.")
+    intro.section("Marking",
+                  "The Catchment Policy Memo is the only graded work. The weekly questions "
+                  "are for practice. The instructions for the memo are on the last page.")
     readings = Page("POL 306  /  SEMINAR GUIDE", "Reading the record", "Weeks 2 through 6")
     readings.section("Reading order",
                      "Start with the original budget narrative, then mark every claim about "
@@ -184,21 +185,21 @@ def en_prose():
                      "that appears to rest on an unstated assumption. Cite relevant passages "
                      "from the case files using the page numbers printed on the originals.")
     submit = Page("POL 306  /  FINAL SUBMISSION", "From argument to decision", "Instructions for the final fortnight")
-    submit.line("Assessment: Catchment Policy Memo", bold=True)
     submit.paragraph("Use the first paragraph to state the decision and why it belongs with "
                      "the party you have identified. In the following sections distinguish the "
                      "service failures themselves from disagreements about the service target. "
                      "Provide a practical way to test whether your proposal helped.")
-    submit.paragraph("The upload deadline for the memo is 14:30 on 11 Dec 2026. The portal "
-                     "opens earlier so students can test whether their footnotes render.")
+    submit.paragraph("The portal opens a week early. All Catchment Policy Memos must be uploaded to "
+                     "Canvas no later than 14:30 on 11 Dec 2026. Check the Canvas preview to make "
+                     "sure your footnotes render before you submit.")
     submit.paragraph("You may ask formatting questions during the drop-in session on 8 Dec "
                      "2026 at 10:30. The instructor will post general answers afterwards.")
     return [intro, readings, practice, submit]
 
 
 def pt_table():
-    intro = Page("INSTITUTO COSTEIRO  /  CMP 318", "Ementa da disciplina", "2º semestre de 2026 | Turma N")
-    intro.line("Disciplina: Sistemas Distribuídos", bold=True)
+    intro = Page("INSTITUTO COSTEIRO  /  DEPARTAMENTO DE COMPUTAÇÃO", "CMP 318 · Sistemas Distribuídos",
+                 "Plano de ensino | 2º semestre de 2026 | Turma N")
     intro.section("Objetivos",
                   "Analisar os efeitos de falhas parciais em aplicações distribuídas. As aulas "
                   "práticas alternam ensaios de replicação e exercícios de diagnóstico.",
@@ -209,25 +210,24 @@ def pt_table():
                   "análise e identifica a origem dos dados em uma nota metodológica.")
     schedule = Page("CMP 318  /  CALENDÁRIO", "Atividades e entregas", "Horário local do campus")
     schedule.table([
-        ("Atividade", "Data e hora"),
+        ("Atividade", "Agenda da turma"),
         ("Plantão de dúvidas", "26 de novembro de 2026, às 18h30"),
-        ("Avaliação: Relatório de Replicação", "10 de dezembro de 2026, às 18h30"),
+        ("Relatório de Replicação", "10 de dezembro de 2026, às 18h30"),
         ("Devolutiva coletiva", "17 de dezembro de 2026, às 20h00"),
     ])
-    schedule.section("Relatório", "Inclua a configuração do ensaio e o registro das falhas. "
-                     "Envie os gráficos em escala legível junto com a discussão das limitações.")
+    schedule.section("Sobre a entrega", "O relatório é a única atividade com nota. Inclua a "
+                     "configuração do ensaio, o registro das falhas e os gráficos em escala legível.")
     return [intro, schedule]
 
 
 def pt_amendment():
-    intro = Page("CENTRO UNIVERSITÁRIO DO VALE  /  DAD 204", "Ementa da disciplina", "Oferta de 2026.2 | Vespertino")
-    intro.line("Disciplina: Ética em Dados Aplicada", bold=True)
+    intro = Page("CENTRO UNIVERSITÁRIO DO VALE  /  DAD 204", "Ética em Dados Aplicada",
+                 "Guia da unidade curricular | 2026.2 | Vespertino")
     intro.section("Estudos de caso",
                   "A turma compara as justificativas de duas políticas de acesso a dados "
                   "públicos e discute como registrar objeções sem expor os participantes.")
-    intro.line("Avaliação: Parecer de Impacto", bold=True)
-    intro.line("Prazo provisório de entrega: 20/11/2026 às 17:00")
-    intro.paragraph("Consulte as notas da coordenação para confirmar a data antes do envio.")
+    intro.section("Parecer de Impacto", "O trabalho vale 40% da média e deve ser enviado pelo "
+                  "portal acadêmico até 20/11/2026 às 17:00.")
     rubric = Page("DAD 204  /  CRITÉRIOS", "Orientações para o parecer", "Componente individual")
     rubric.section("Justificativas e fontes",
                    "Descreva a finalidade da coleta antes de avaliar a proporcionalidade. "
@@ -236,29 +236,27 @@ def pt_amendment():
                    "observado numa medição. Os dois registros podem orientar a recomendação.",
                    "A roda de conversa de 13/11/2026 às 15h00 é preparatória. "
                    "Traga um trecho do caso que ajude a esclarecer o seu argumento.")
-    notice = Page("COORDENAÇÃO DE GRADUAÇÃO  /  DAD 204", "Retificação", "Publicada em 09/11/2026")
-    notice.paragraph("Por ajuste no calendário da secretaria, a data provisória da primeira "
-                     "página fica revogada. Vale o prazo abaixo para todas as turmas.")
-    notice.line("Parecer de Impacto - prazo final de entrega: 04/12/2026 às 19h00", bold=True)
-    notice.section("Vigência", "A coordenação confirma a mudança de data. Os critérios de análise "
-                   "e o procedimento para protocolo permanecem os mesmos.")
+    notice = Page("COMUNICADO DA COORDENAÇÃO  /  DAD 204", "Novo Calendário", "Publicação de 09/11/2026")
+    notice.paragraph("O portal ficará fora do ar durante a semana prevista para receber os trabalhos. "
+                     "Em substituição à data do guia, o sistema aceitará o Parecer de Impacto até "
+                     "04/12/2026 às 19h00.")
+    notice.paragraph("O formulário continua disponível no mesmo endereço. Quem já enviou o parecer "
+                     "pode substituir o arquivo pela versão final dentro do novo período.")
     return [intro, rubric, notice]
 
 
 def pt_no_time():
-    intro = Page("ESCOLA SUPERIOR DA SERRA  /  MAT 229", "Ementa da disciplina", "2026.2 | Plano de ensino")
-    intro.line("Disciplina: Cálculo Numérico", bold=True)
+    intro = Page("ESCOLA SUPERIOR DA SERRA  /  MAT 229", "Cálculo Numérico", "Programa | 2026.2")
     intro.section("Resultados de aprendizagem",
                   "Estimar erros de arredondamento e truncamento. Comparar métodos "
                   "iterativos usando o mesmo problema inicial e justificar a escolha "
                   "da tolerância em cada simulação.",
                   "A monitoria presencial ocorre às 16h00 nas quintas-feiras. "
                   "O encontro de 19 de novembro de 2026 será dedicado às dúvidas sobre matrizes.")
-    submit = Page("MAT 229  /  TRABALHO INDIVIDUAL", "Relato de convergência", "Roteiro de entrega")
-    submit.line("Avaliação: Estudo de Convergência", bold=True)
+    submit = Page("MAT 229  /  TRABALHO INDIVIDUAL", "Estudo de Convergência", "Relatório escrito | 30% da nota")
     submit.paragraph("O relatório deve conter uma tabela de resíduos e uma discussão sobre "
                      "o efeito da tolerância. Anexe os dados de entrada usados na análise.")
-    submit.line("Prazo de entrega do estudo: 15 de dezembro de 2026", bold=True)
+    submit.paragraph("Poste o Estudo de Convergência no ambiente virtual até 15 de dezembro de 2026.")
     submit.paragraph("A devolutiva ficará disponível em 22 de dezembro de 2026. "
                      "Quem precisar de revisão pode procurar a monitoria de janeiro.")
     return [intro, submit]
