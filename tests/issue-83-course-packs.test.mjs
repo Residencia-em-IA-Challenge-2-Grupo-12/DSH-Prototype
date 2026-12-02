@@ -171,6 +171,10 @@ test('each dev bundle passes schema, real preload, lookup isolation and contamin
     assert.equal(digest(bytes), sha256);
     assert.deepEqual(checkLookupPreload(packet, bundle.oracle.pdfLookupTarget), { clean: true, findings: [] });
     preloads.push({ bundle, packet });
+    if (!bundle.oracle.pdfLookupTarget) {
+      assert.ok(bundle.oracle.requestedThrough?.initial);
+      assert.equal(bundle.oracle.expectedPreferences?.through, bundle.oracle.requestedThrough.initial);
+    }
     if (bundle.oracle.pdfLookupTarget) {
       assert.deepEqual(packet.pdfs[0].pages.map(page => page.page), [1, 2]);
       assert.equal(bundle.oracle.pdfLookupTarget.page, 6);

@@ -192,7 +192,7 @@ function caseManifest(spec, tuple) {
         requestedThrough: { initial: through, revised: through },
         expectedPreferences: {
           studyWindows: windows.map(weekday => ({ weekday, start: '18:00', end: '20:00' })),
-          targetHours, maxDailyStudyHours: 1, studyBreakMinutes: 15,
+          targetHours, maxDailyStudyHours: 1, studyBreakMinutes: 15, through,
         },
         revision: { avoidDates: [avoid], preserve: ['courses', 'studyWindows', 'targetHours',
           'maxDailyStudyHours', 'studyBreakMinutes', 'through', 'requestedThrough'] },

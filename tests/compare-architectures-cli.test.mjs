@@ -470,6 +470,21 @@ test('mid-run artifact collision still closes network listeners and the SQLite w
 });
 
 
+function ordinaryProposal({ revised, dropRecurring, through = '2026-10-02', avoid = '2026-10-01' } = {}) {
+  return {
+    action: 'propose', message: 'Aqui está a proposta para sua revisão.',
+    record: {
+      courses: [{ name: 'Cartografia Sonora', date: '2026-10-05', time: '12:00',
+        citation: { path: 'ementa.pdf', page: 2, quote: 'Prova 1 05/10/2026 às 12:00 25%' } }],
+      studyWindows: (revised && dropRecurring ? [2, 3] : [2, 3, 4])
+        .map(weekday => ({ weekday, start: '18:00', end: '20:00' })),
+      targetHours: 2, maxDailyStudyHours: 1, studyBreakMinutes: 15, through,
+      requestedThrough: '2026-10-02', assumption: 'Manter os horários já informados.',
+    },
+    ...(revised ? { options: { avoidDates: [avoid] } } : {}),
+  };
+}
+
 test('the ordinary plan keeps the earlier Thursday when the later date is excluded', async () => {
   const config = parseComparisonArgs(['--offline-stub', '--cases', ids[0], '--architectures', 'approach-a2']);
   for (const dropRecurring of [false, true]) {
@@ -477,23 +492,66 @@ test('the ordinary plan keeps the earlier Thursday when the later date is exclud
       async stubUpstream(_url, { body }) {
         const { model, messages } = JSON.parse(body);
         const revised = messages.at(-1).content.includes('1º de outubro');
-        return completion(model, {
-          action: 'propose', message: 'Aqui está a proposta para sua revisão.',
-          record: {
-            courses: [{ name: 'Cartografia Sonora', date: '2026-10-05', time: '12:00',
-              citation: { path: 'ementa.pdf', page: 2, quote: 'Prova 1 05/10/2026 às 12:00 25%' } }],
-            studyWindows: (revised && dropRecurring ? [2, 3] : [2, 3, 4])
-              .map(weekday => ({ weekday, start: '18:00', end: '20:00' })),
-            targetHours: 2, maxDailyStudyHours: 1, studyBreakMinutes: 15, through: '2026-10-02',
-            requestedThrough: '2026-10-02', assumption: 'Manter os horários já informados.',
-          },
-          ...(revised ? { options: { avoidDates: ['2026-10-01'] } } : {}),
-        });
+        return completion(model, ordinaryProposal({ revised, dropRecurring }));
       },
     });
     assert.ok(runs[0].frictionDelivered, JSON.stringify(runs[0].failure));
     assert.equal(runs[0].rawModel.passed, !dropRecurring);
     assert.equal(runs[0].passed, !dropRecurring, JSON.stringify(runs[0].gates));
     if (dropRecurring) assert.equal(runs[0].rejectedPreferences[0].findings[0].field, 'studyWindows');
+  }
+});
+
+test('both runners distinguish full coverage, a dropped week, and an authorized availability clamp', async t => {
+  const directory = await scratch(t);
+  const bundleDir = path.join(directory, 'authorized-clamp');
+  await cp(`fixtures/eval-v2-83-dev/${ids[0]}`, bundleDir, { recursive: true });
+  const caseFile = path.join(bundleDir, 'case.json');
+  const bundle = JSON.parse(await readFile(caseFile, 'utf8'));
+  bundle.initialRequest += ' Só tenho disponibilidade até 25 de setembro. Ainda assim, quero saber o que dá para cobrir no plano até 2 de outubro.';
+  bundle.frictionMove = 'Quinta, 24 de setembro, vou cobrir o turno de uma colega. Tira só essa data do plano, por favor.';
+  bundle.oracle.expectedPreferences.through = '2026-09-25';
+  bundle.oracle.revision.avoidDates = ['2026-09-24'];
+  await writeFile(caseFile, JSON.stringify(bundle));
+
+  const scenarios = [
+    { name: 'full duration', through: '2026-10-02', avoid: '2026-10-01', friction: '1º de outubro',
+      expectedStatus: 'covered', weeks: 2 },
+    { name: 'dropped week', through: '2026-09-25', avoid: '2026-10-01', friction: '1º de outubro' },
+    { name: 'authorized clamp', through: '2026-09-25', avoid: '2026-09-24', friction: '24 de setembro',
+      expectedStatus: 'covered_with_clamp', weeks: 1, bundleDir },
+  ];
+  for (const { name, through, avoid, friction, expectedStatus, weeks, bundleDir } of scenarios) {
+    const cases = bundleDir ? ['--bundle-dirs', bundleDir] : ['--cases', ids[0]];
+    const config = parseComparisonArgs(['--offline-stub', '--architectures', 'approach-b,approach-a2', ...cases]);
+    const { runs } = await executeComparison(config, {
+      planningAudit: true,
+      async stubUpstream(_url, { body }) {
+        const { model, messages } = JSON.parse(body);
+        const revised = messages.at(-1).content.includes(friction);
+        return completion(model, ordinaryProposal({ revised, through, avoid }));
+      },
+    });
+    assert.deepEqual(runs.map(row => row.architectureId), ['approach-b', 'approach-a2']);
+    for (const row of runs) {
+      const context = `${name} / ${row.architectureId}`;
+      assert.equal(row.rawModel.passed, Boolean(expectedStatus), context);
+      assert.equal(row.passed, Boolean(expectedStatus), `${context} ${JSON.stringify(row.gates)}`);
+      if (!expectedStatus) {
+        assert.ok(row.rejectedPreferences.some(({ findings }) => findings.some(finding =>
+          finding.field === 'through' && finding.reason === 'value_mismatch' &&
+            finding.expected === '2026-10-02' && finding.submitted === '2026-09-25')), context);
+        continue;
+      }
+      assert.equal(row.gates.requested_coverage.passed, true, context);
+      assert.deepEqual(row.planningAudit.coverage.map(item => item.stage), ['initial', 'revised'], context);
+      for (const coverage of row.planningAudit.coverage) {
+        assert.equal(coverage.status, expectedStatus, context);
+        assert.equal(coverage.horizon.weeks, weeks, context);
+        assert.equal(coverage.outlookWeeks, weeks, context);
+        assert.equal(coverage.horizon.through, through, context);
+        assert.equal(coverage.confirmedRequestedThrough, '2026-10-02', context);
+      }
+    }
   }
 });

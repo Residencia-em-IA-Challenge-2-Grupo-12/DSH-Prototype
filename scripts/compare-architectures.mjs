@@ -575,7 +575,7 @@ async function requireRegularArtifacts(directory, names, exclusive) {
   }
 }
 
-async function runCells({ config, prepared, directory, budgetDirectory, stubUpstream, onListening }) {
+async function runCells({ config, prepared, directory, budgetDirectory, stubUpstream, onListening, planningAudit }) {
   const { cells, manifest } = prepared;
   const finals = ['manifest.json', 'runs.jsonl', 'report.json', 'SUMMARY.md'];
   await requireRegularArtifacts(directory, finals, true);
@@ -631,7 +631,7 @@ async function runCells({ config, prepared, directory, budgetDirectory, stubUpst
         });
       } };
       const result = await runCase({ cell, gateway: observedGateway,
-        runnerUrl, fetchImpl,
+        runnerUrl, fetchImpl, planningAudit,
         operator: config.operatorMode === 'scripted' ? scriptedOperator : undefined, operatorProviderPin: config.operatorProvider,
         operatorCache, judgeModels: config.judgeModels, expectedPreload: manifest.bundlePreloadHashes[cell.bundle.caseId],
       });
@@ -665,7 +665,7 @@ async function runCells({ config, prepared, directory, budgetDirectory, stubUpst
   }
 }
 
-export async function executeComparison(config, { stubUpstream = offlineUpstream, onListening } = {}) {
+export async function executeComparison(config, { stubUpstream = offlineUpstream, onListening, planningAudit } = {}) {
   const outDir = config.outDir === undefined ? undefined : await outsideGitPath(config.outDir, ROOT);
   const budgetDir = config.budgetDir === undefined ? undefined : await outsideGitPath(config.budgetDir, ROOT);
   if (config.mode === 'live' && !outDir) reject('Live execution requires an output directory');
@@ -674,7 +674,7 @@ export async function executeComparison(config, { stubUpstream = offlineUpstream
   const temporary = !outDir && await mkdtemp(path.join(tmpdir(), 'study-architecture-comparison-'));
   const directory = outDir || temporary;
   try {
-    return await runCells({ config, prepared, directory, budgetDirectory: budgetDir || directory, stubUpstream, onListening });
+    return await runCells({ config, prepared, directory, budgetDirectory: budgetDir || directory, stubUpstream, onListening, planningAudit });
   } finally {
     if (temporary) await rm(temporary, { recursive: true, force: true });
   }

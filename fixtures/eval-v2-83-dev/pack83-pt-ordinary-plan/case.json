@@ -87,7 +87,8 @@
       ],
       "targetHours": 2,
       "maxDailyStudyHours": 1,
-      "studyBreakMinutes": 15
+      "studyBreakMinutes": 15,
+      "through": "2026-10-02"
     },
     "revision": {
       "avoidDates": [
