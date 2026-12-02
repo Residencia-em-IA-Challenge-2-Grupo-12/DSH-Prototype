@@ -14,7 +14,7 @@
 | Priority | Track / Issues | Concrete Goal |
 | --- | --- | --- |
 | **Now (High)** | **Consolidated replay (`#82`)** | Consolidate `#81` and the clean objective parts of `#80`/`#79` onto `main`, preserving evidence and review gates. |
-| **Next (High)** | **Clairic evaluation (`#84`)** | Run a clean Workers AI November Clairic evaluation with null-model and LLM baselines after consolidation. |
+| **Next (High)** | **Clairic & extractions (`#84`)** | `In review` via PR #86 (Stage 3.3 + 3.4 complete). Keep `gpt-6-luna` default; `liquid/d1.2-ultra` & `pplx-decider-v1.3` parked behind replay-trace triggers; close `#84` on merge. |
 | **Next (High)** | **Interface walkthrough (`#44`)** | Run 3–5 classmate walkthroughs using `exp/interface-comparison`; publish findings and the winning direction. |
 | **Next** | **`#83`** | Keep visible for follow-up alongside the consolidated replay and evaluation; consult the issue for its current scope and dependencies. |
 | **Next** | **Approach A vs B (`#47`, `studybuddy`)** | Compare the staged StudyBuddy pipeline with the single-agent approach and carry proven choices into a later `studybuddy` rewrite. |
@@ -30,7 +30,7 @@
 ## Working Rules
 
 - Follow [AGENTS.md](../AGENTS.md), including the one-engineering-PR plus one-bounded-spike WIP cap, listing open PRs and unpushed branches before new work, and durable artifacts for `In review`.
-- Use mandatory cross-family verification for merges and `"Met"` experiment handoffs. Run null-model ablations and out-of-template phrasing checks for deterministic downstream verifiers; report raw and post-processed outputs separately.
+- Proactively suggest cross-family verification for non-trivial merges, contract changes, and paid runs (never claiming sign-off without running it). Run null-model ablations and out-of-template phrasing checks for deterministic downstream verifiers; report raw and post-processed outputs separately.
 - Autonomous spikes get one bounded pass (hypothesis → inspectable check → uncertainty reduced); pause before stacking synthetic layers unless unblocking a `Now` priority. Keep hard gates on structured, deterministic contracts rather than hand-maintained prose oracles.
 - Keep mutable state and spend ledgers out of `.git/`. Start post-run handoffs with `Executed: X/Y | Model/checkpoint served: <id> | Branch/PR state: <state>`.
 - Apply the [product scope guard](foundation-roadmap.md#product-scope) and the evidence, handoff, and decision gates in [CONTRIBUTING.md](../.github/CONTRIBUTING.md).
