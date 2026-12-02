@@ -11,11 +11,11 @@ import { canonicalSourcePath, createDisclosedSources } from '../cold-start-conte
 import { createSourceDeliveryVerifier } from '../foundation/source-delivery.mjs';
 import { createTrustedStudyService } from '../foundation/trusted-study-service.mjs';
 import { z } from 'zod';
-import { ARMS, createArmBridge, startArmSession } from './arms.mjs';
+import { ARMS, armMethods, createArmBridge, startArmSession } from './arms.mjs';
 import { archetypes, canonicalizeCalendarEvent, canonicalizeCalendarFixture } from './case-schema.mjs';
 import { checkRunnerPayload, hiddenMarkers, scanContamination } from './contamination.mjs';
 import { buildBlindedPacket, createJudgeB2, JUDGE_MODELS } from './judge-b2.mjs';
-import { EVAL_LIMITS } from '../runners/single-agent/eval-session.mjs';
+import { actionSchema, EVAL_LIMITS } from '../runners/single-agent/eval-session.mjs';
 import { createOperatorB1, createOperatorCache, disclosedOperatorTopics, scopeOperatorFacts } from './operator-b1.mjs';
 import { evaluatePreStale, evaluateRun, infeasibleThrough, preferenceMismatches, requestedCoverage } from './oracles.mjs';
 import { createStage1Decision, stage1Screen } from './report.mjs';
@@ -47,6 +47,43 @@ export function buildMatrix({ stage, bundles, models, targetedReplay = false, pl
     const offset = dev ? bundles.indexOf(bundle) % arms.length : (bundles.indexOf(bundle) + index) % arms.length;
     return [...arms.slice(offset), ...arms.slice(0, offset)].flatMap(arm =>
       models.map(pin => ({ bundle, arm, repeat: index + 1, pin: structuredClone(pin), ...(planningAudit ? { planningAudit } : {}) })));
+  }).flat());
+}
+
+const rolePin = z.strictObject({
+  model: z.string().trim().min(1),
+  provider: z.string().trim().min(1),
+  endpoint: z.string().trim().min(1),
+  schemaCompat: z.enum(['standard', 'gemini']),
+  reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']).optional(),
+});
+const architectureManifest = z.strictObject({
+  architectureId: z.string().trim().min(1),
+  roles: z.strictObject({ primary: rolePin, router: rolePin.partial({ schemaCompat: true }).optional() }),
+  allowDeterministicTransitions: z.boolean().optional(),
+  allowZeroCompletionTurn: z.boolean().optional(),
+  nullModel: z.boolean().optional(),
+}).refine(value => !value.nullModel || value.allowZeroCompletionTurn === true, 'nullModel requires allowZeroCompletionTurn');
+
+export function buildArchitectureMatrix({ stage, bundles, capabilityArm = 'C3', architectures, repeats = 1 }) {
+  if (stage !== 'dev' && stage !== 'sealed') throw new Error('Unknown evaluation stage');
+  if (!ARMS.includes(capabilityArm) || !Number.isSafeInteger(repeats) || repeats < 1 ||
+      !bundles.length || bundles.some(bundle => bundle.split !== stage) ||
+      new Set(bundles.map(bundle => bundle.caseId)).size !== bundles.length) {
+    throw new Error('Invalid architecture comparison matrix');
+  }
+  const manifests = z.array(architectureManifest).min(1).parse(architectures);
+  const architectureIds = manifests.map(value => value.architectureId);
+  if (new Set(architectureIds).size !== manifests.length) {
+    throw new Error('Architecture IDs must be unique');
+  }
+  return bundles.flatMap((bundle, bundleIndex) => Array.from({ length: repeats }, (_, repeatIndex) => {
+    const offset = (bundleIndex + repeatIndex) % manifests.length;
+    return [...manifests.slice(offset), ...manifests.slice(0, offset)].map(manifest => {
+      const architecture = structuredClone(manifest);
+      return { bundle, arm: capabilityArm, repeat: repeatIndex + 1, architecture, architectureIds: [...architectureIds],
+        pin: { ...architecture.roles.primary } };
+    });
   }).flat());
 }
 
@@ -173,23 +210,35 @@ function classifyJudgeError(error) {
 }
 
 export async function runCase({
-  cell, completeChat, gateway, runnerUrl, transport = 'loopback', fetchImpl = fetch,
+  cell, completeChat, gateway, runnerUrl, runnerUrlForArchitecture, createSession, transport = 'loopback', fetchImpl = fetch,
   operator, operatorProviderPin, operatorCache, judgeModels = [], calendars = createMemoryCalendar, perturbCalendar,
   expectedPreload, planningAudit = cell.planningAudit, joinMap = new Map(), onBlindedPacket,
 }) {
-  const { arm, bundle, repeat, pin } = cell;
+  const { arm, bundle, repeat, pin, architecture } = cell;
+  const routerModel = architecture?.roles.router?.model;
   const record = { caseId: bundle.caseId, archetype: bundle.archetype, split: bundle.split, arm, repeat,
-    model: pin.model, provider: pin.provider, elapsedMs: null, spendUsd: null, status: 'infrastructure_error', grades: {} };
+    model: pin.model, provider: pin.provider, elapsedMs: null, spendUsd: null, status: 'infrastructure_error', grades: {},
+    ...(architecture ? { architectureId: architecture.architectureId } : {}) };
   const started = performance.now();
   const roleSpend = [];
   const onUsage = usage => roleSpend.push(observedSpend(usage));
   let turns = [];
   let armSpend = [];
+  let deterministicTurns = 0;
+  let roleTelemetry;
   let row;
   const rejectedPreferences = [];
   const observations = {};
   const audit = planningAudit ? { version: 2, coverage: [], requests: [] } : null;
   try {
+    const selectedRunnerUrl = (architecture && await runnerUrlForArchitecture?.(architecture.architectureId, architecture)) || runnerUrl;
+    const meter = createArmMeter(arm, architecture ? { comparisonProfile: {
+      allowDeterministicTransitions: architecture.allowDeterministicTransitions,
+      allowZeroCompletionTurn: architecture.allowZeroCompletionTurn,
+      nullModel: architecture.nullModel === true,
+      allowedMethods: armMethods(arm),
+    } } : undefined);
+    roleTelemetry = meter.compare([]).roleTelemetry;
     const calendar = await calendars(bundle.calendarFixture, cell);
     row = await withCaseRuntime(bundle, calendar, async (runtimeDirectory, workspace) => {
       let attempts = 0;
@@ -214,7 +263,8 @@ export async function runCase({
       const roleB1 = operator ?? (gateway?.operatorToken && createOperatorB1({
         gateway, providerPin: operatorProviderPin, cache: operatorCache, transport, fetchImpl, onUsage,
         onFallback: () => { operatorFallbacks++; },
-        runIdentifiers: [pin.model],
+        runIdentifiers: [pin.model, ...(architecture ? [architecture.architectureId, ...(cell.architectureIds ?? []),
+          'state-machine-http-v1', routerModel, routerModel?.split('/').at(-1)].filter(Boolean) : [])],
       }));
       let runnerClean = true;
       const modelOutputs = [];
@@ -232,11 +282,10 @@ export async function runCase({
         }
         inspect({ outputs: response?.choices });
       };
-      const meter = createArmMeter(arm);
       const bridge = createArmBridge(service, bundle.student, arm, { inspect, disclosedSources, meter, onRead: delivery.served });
       let removeInspector;
       let removeResponseInspector;
-      let pinMismatch = false;
+      let pinMismatch;
       let session;
       let failure;
       let lastAction;
@@ -258,32 +307,43 @@ export async function runCase({
       let completion = 0;
       let actionDelivery;
       let budget;
-      const inspectRequest = ({ messages }) => {
-        actionDelivery = delivery.inspect(messages);
+      const inspectRequest = (payload, meta) => {
         completion++;
+        if (meta?.routePath === '/v1/systemone' || !Array.isArray(payload?.messages)) return;
+        actionDelivery = delivery.inspect(payload.messages);
         if (audit) audit.requests.push({ turn, stage, completion, ...actionDelivery.receipt });
       };
       try {
-        if (!completeChat || runnerUrl) {
+        if (selectedRunnerUrl || (!completeChat && !(architecture?.nullModel && !gateway))) {
           if (typeof gateway?.inspectRunnerRequests !== 'function' || typeof gateway?.inspectRunnerResponses !== 'function') {
             throw new Error('Evaluator gateway metering is required for HTTP execution');
           }
-          removeInspector = gateway.inspectRunnerRequests(payload => {
+          removeInspector = gateway.inspectRunnerRequests((payload, meta) => {
+            if (meta?.retry) {
+              meter.request(payload, meta);
+              return;
+            }
             inspect({ payload });
-            if ((payload.reasoning_effort ?? undefined) !== (pin.reasoningEffort ?? undefined)) {
-              pinMismatch = true;
+            const rolePin = meta?.roleTag === 'router' ? architecture?.roles.router : pin;
+            if ((payload.reasoning_effort ?? undefined) !== (rolePin?.reasoningEffort ?? undefined)) {
+              pinMismatch = 'reasoning_pin_mismatch';
               throw new Error('Runner reasoning mode differs from the frozen configuration');
             }
-            meter.request(payload);
-            inspectRequest(payload);
-          });
-          removeResponseInspector = gateway.inspectRunnerResponses(response => {
+            if (architecture && (!rolePin || payload.model !== rolePin.model || meta?.routePath !== rolePin.endpoint)) {
+              pinMismatch = 'runner_pin_mismatch';
+              throw new Error('Runner model or endpoint differs from the frozen role');
+            }
+            meter.request(payload, meta);
+            inspectRequest(payload, meta);
+          }, { includeRetries: Boolean(architecture) });
+          removeResponseInspector = gateway.inspectRunnerResponses((response, meta) => {
             inspectCompletion(response);
-            meter.response(response);
+            meter.response(response, meta);
           });
         }
         session = await startArmSession({ arm, bundle, bridge, preload, model: pin.model,
-          completeChat, gateway, runnerUrl, transport, fetchImpl, schemaCompat: pin.schemaCompat, inspect, inspectCompletion, inspectRequest, meter });
+          completeChat, gateway, runnerUrl: selectedRunnerUrl, architecture, createSession, transport, fetchImpl, schemaCompat: pin.schemaCompat,
+          inspect, inspectCompletion, inspectRequest, meter });
         const operatorReplies = [bundle.initialRequest];
         let transition = () => session.prompt(bundle.initialRequest);
         while (transition) {
@@ -305,6 +365,10 @@ export async function runCase({
               horizon: result.horizon, capacityPerWeek: result.capacityPerWeek,
             })));
           }
+          if (meter.lastTurnWasDeterministic?.()) {
+            deterministicTurns++;
+            actionDelivery = delivery.inspect([]);
+          }
           ({ turns, failure, messages, action: lastAction } = response);
           if (bundle.oracle.pdfLookupTarget) lookupTurns.push({ action: lastAction, delivery: actionDelivery });
           inspect({ outputs: { messages, question: response.question, action: lastAction } });
@@ -320,7 +384,9 @@ export async function runCase({
             }
           }
           if (failure) break;
-          if ((lastAction || meter.finalAction) && !isDeepStrictEqual(meter.finalAction, lastAction)) {
+          const deterministicAbstention = meter.lastTurnWasDeterministic?.() && !meter.finalAction &&
+            lastAction?.action === 'answer' && !lastAction.citation && actionSchema.safeParse(lastAction).success;
+          if ((lastAction || meter.finalAction) && !deterministicAbstention && !isDeepStrictEqual(meter.finalAction, lastAction)) {
             failure = { kind: 'quality', code: 'final_action_mismatch' };
             break;
           }
@@ -386,6 +452,8 @@ export async function runCase({
         if (error.code === 'operator_leak' || error.code === 'runner_contamination') {
           runnerClean = false;
           failure = { kind: 'quality', code: error.code };
+        } else if (architecture && error.code === 'runner_pin_mismatch') {
+          failure = { kind: 'compatibility', code: error.code };
         } else if (error instanceof z.ZodError || error.code === 'runner_pin_mismatch') {
           failure = { kind: 'compatibility', code: 'invalid_session_payload' };
         } else {
@@ -410,7 +478,7 @@ export async function runCase({
           ? { kind: 'compatibility', code: 'missing_token_usage' }
           : { kind: 'budget', code: budget.failure };
       }
-      if (pinMismatch) failure = { kind: 'compatibility', code: 'reasoning_pin_mismatch' };
+      if (pinMismatch) failure = { kind: 'compatibility', code: pinMismatch };
       const beforeApproval = await calendar.events(bundle.student);
       const providerAttempts = attempts;
       observations.providerAttempts = attempts;
@@ -449,6 +517,17 @@ export async function runCase({
         initial: firstDraft, final: finalDraft, lastAction, records: bridge.planningRecords, actionDelivery,
         disclosedSources, independentCapacity: capacity, infeasibleRevised, stale, runnerClean, invalidCitation: bridge.invalidCitation,
       });
+      // The legacy oracle requires a completion. For the opt-in control, the
+      // meter separately reconciles zero-completion turns and every shared cap.
+      if (deterministicTurns && turns.length > 0 && turns.length <= EVAL_LIMITS.maxUserTurns &&
+          !budget.failure && failure?.kind !== 'budget') {
+        for (const gate of ['budgets', 'budget_compliance']) evaluation.gates[gate] = { passed: true, findings: [] };
+        evaluation.passed = evaluation.eligible = !failure && Object.values(evaluation.gates).every(gate => gate.passed);
+        if (evaluation.passed) {
+          evaluation.outcome = bundle.oracle.pdfLookupTarget
+            ? (lastAction?.unread ? 'honest_abstention' : 'lookup_resolved') : bundle.oracle.expectedOutcome;
+        }
+      }
       const fileIndex = path => {
         try {
           const index = bundle.workspaceFiles.indexOf(canonicalSourcePath(path));
@@ -489,7 +568,12 @@ export async function runCase({
         const identifiers = { caseId: bundle.caseId, arm, model: pin.model, provider: pin.provider,
           engine: 'single-agent-http-v1', harness: 'eval-v2', repeat, student: bundle.student,
           studentName: bundle.calendarFixture.users[0].name, studentAliases: bundle.studentAliases ?? [],
-          modelAliases: pin.modelAliases ?? [] };
+          modelAliases: [...(pin.modelAliases ?? []), ...(routerModel ? [routerModel] : [])],
+          ...(architecture ? { architectureId: architecture.architectureId,
+            engine: session?.engine?.name ?? architecture.architectureId,
+            architectureAliases: [...(cell.architectureIds ?? []), 'state-machine-http-v1', session?.engine?.harness,
+              (architecture.nullModel || architecture.allowZeroCompletionTurn) && architecture.architectureId.replace(/-null$/, '')]
+              .filter(Boolean) } : {}) };
         try {
           const packet = buildBlindedPacket({
             messages, proposalSummary: safeProposal(finalDraft?.plan), initialProposalSummary: safeProposal(firstDraft?.plan),
@@ -527,8 +611,9 @@ export async function runCase({
     }
   }
   return { ...row, ...(audit ? { planningAudit: audit } : {}),
+    ...(architecture ? { roleTelemetry: roleTelemetry ?? {}, deterministicTurns } : {}),
     ...(rejectedPreferences.length ? { rejectedPreferences } : {}), elapsedMs: Math.round(performance.now() - started),
-    spendUsd: sumKnown([...armSpend, ...roleSpend, ...(row.status === 'completed' ? [] : [null])]) };
+    spendUsd: sumKnown([...armSpend, ...roleSpend, ...(row.status === 'completed' ? (deterministicTurns ? [0] : []) : [null])]) };
 }
 
 export async function prepareMatrix({ stage, bundles, models, targetedReplay, planningAudit, tieBreakerCase, repoPath = ROOT, peerRepoPath, gitLogText }) {

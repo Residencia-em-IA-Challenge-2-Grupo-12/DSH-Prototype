@@ -233,3 +233,64 @@ export function buildReport({ runs, stage, tieBreakCaseId }) {
     nullResult: stage === 'sealed' ? nullResult(runs, pairs) : null,
   };
 }
+
+const meterFields = ['completions', 'toolAttempts', 'inputTokens', 'generatedTokens'];
+const roleFields = ['calls', 'inputTokens', 'generatedTokens', 'unknownCostCalls', 'elapsedMs'];
+const sumField = (rows, field) => rows.reduce((sum, row) => sum + row[field], 0);
+const sumSpend = rows => rows.length && rows.every(row => Number.isFinite(row.spendUsd) && row.spendUsd >= 0)
+  ? sumField(rows, 'spendUsd') : null;
+
+function architectureSummary(rows) {
+  const turnTotals = rows.flatMap(row => row.serverTurns ?? row.turns ?? []);
+  const elapsed = rows.map(row => row.elapsedMs).filter(Number.isFinite).sort((a, b) => a - b);
+  const mid = Math.floor(elapsed.length / 2);
+  const roles = [...new Set(rows.flatMap(row => Object.keys(row.roleTelemetry ?? {})))];
+  return {
+    ...summary(rows),
+    lookupResolved: rows.filter(row => row.passed && row.outcome === 'lookup_resolved').length,
+    honestAbstention: rows.filter(row => row.passed && row.outcome === 'honest_abstention').length,
+    elapsedMs: {
+      mean: rate(elapsed.reduce((sum, time) => sum + time, 0), elapsed.length),
+      median: elapsed.length ? (elapsed[mid] + elapsed[Math.floor((elapsed.length - 1) / 2)]) / 2 : null,
+    },
+    ...Object.fromEntries(meterFields.map(field => [field, sumField(turnTotals, field)])),
+    deterministicTurns: rows.reduce((sum, row) => sum + (row.deterministicTurns ?? 0), 0),
+    spendUsd: sumSpend(rows),
+    unknownSpendRuns: rows.filter(row => row.spendUsd === null || row.spendUsd === undefined).length,
+    roleTelemetry: Object.fromEntries(roles.map(role => {
+      const entries = rows.flatMap(row => row.roleTelemetry?.[role] ?? []);
+      return [role, { ...Object.fromEntries(roleFields.map(field => [field, sumField(entries, field)])),
+        spendUsd: sumSpend(entries), servedModels: [...new Set(entries.flatMap(entry => entry.servedModels))] }];
+    })),
+  };
+}
+
+export function buildArchitectureReport({ runs, stage }) {
+  if (stage !== 'dev' && stage !== 'sealed') throw new Error('Unknown evaluation stage');
+  if (runs.some(row => !row.architectureId) || new Set(runs.map(row => row.arm)).size > 1) {
+    throw new Error('Architecture reports require a single capability arm');
+  }
+  const architectures = [...new Set(runs.map(row => row.architectureId))];
+  const blocks = groups(runs, row => key(row.caseId, row.repeat));
+  return {
+    stage,
+    capabilityArm: runs[0]?.arm ?? null,
+    totals: architectureSummary(runs),
+    byArchitecture: Object.fromEntries(architectures.map(id => [id, architectureSummary(runs.filter(row => row.architectureId === id))])),
+    pairs: architectures.flatMap((left, index) => architectures.slice(index + 1).map(right => {
+      const pairs = blocks.map(block => {
+        const score = id => {
+          const matches = block.filter(row => row.architectureId === id);
+          return matches.length === 1 ? quality(matches[0]) : null;
+        };
+        const a = score(left), b = score(right);
+        const result = a === null || b === null ? 'missing' :
+          a === 0 && b === 0 ? 'both_failed' : a > b ? 'left_win' : a < b ? 'right_win' : 'tie';
+        return { caseId: block[0].caseId, repeat: block[0].repeat, result };
+      });
+      const count = result => pairs.filter(pair => pair.result === result).length;
+      return { left, right, n: pairs.length - count('missing'), leftWins: count('left_win'),
+        rightWins: count('right_win'), ties: count('tie'), bothFailed: count('both_failed'), missing: count('missing'), pairs };
+    })),
+  };
+}
