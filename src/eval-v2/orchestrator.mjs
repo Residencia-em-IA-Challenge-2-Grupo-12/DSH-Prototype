@@ -63,7 +63,7 @@ const architectureManifest = z.strictObject({
   allowDeterministicTransitions: z.boolean().optional(),
   allowZeroCompletionTurn: z.boolean().optional(),
   nullModel: z.boolean().optional(),
-});
+}).refine(value => !value.nullModel || value.allowZeroCompletionTurn === true, 'nullModel requires allowZeroCompletionTurn');
 
 export function buildArchitectureMatrix({ stage, bundles, capabilityArm = 'C3', architectures, repeats = 1 }) {
   if (stage !== 'dev' && stage !== 'sealed') throw new Error('Unknown evaluation stage');
@@ -215,6 +215,7 @@ export async function runCase({
   expectedPreload, planningAudit = cell.planningAudit, joinMap = new Map(), onBlindedPacket,
 }) {
   const { arm, bundle, repeat, pin, architecture } = cell;
+  const routerModel = architecture?.roles.router?.model;
   const record = { caseId: bundle.caseId, archetype: bundle.archetype, split: bundle.split, arm, repeat,
     model: pin.model, provider: pin.provider, elapsedMs: null, spendUsd: null, status: 'infrastructure_error', grades: {},
     ...(architecture ? { architectureId: architecture.architectureId } : {}) };
@@ -234,6 +235,7 @@ export async function runCase({
     const meter = createArmMeter(arm, architecture ? { comparisonProfile: {
       allowDeterministicTransitions: architecture.allowDeterministicTransitions,
       allowZeroCompletionTurn: architecture.allowZeroCompletionTurn,
+      nullModel: architecture.nullModel === true,
       allowedMethods: armMethods(arm),
     } } : undefined);
     roleTelemetry = meter.compare([]).roleTelemetry;
@@ -261,7 +263,8 @@ export async function runCase({
       const roleB1 = operator ?? (gateway?.operatorToken && createOperatorB1({
         gateway, providerPin: operatorProviderPin, cache: operatorCache, transport, fetchImpl, onUsage,
         onFallback: () => { operatorFallbacks++; },
-        runIdentifiers: [pin.model, ...(architecture ? [architecture.architectureId, architecture.roles.router?.model].filter(Boolean) : [])],
+        runIdentifiers: [pin.model, ...(architecture ? [architecture.architectureId, ...(cell.architectureIds ?? []),
+          'state-machine-http-v1', routerModel, routerModel?.split('/').at(-1)].filter(Boolean) : [])],
       }));
       let runnerClean = true;
       const modelOutputs = [];
@@ -282,7 +285,7 @@ export async function runCase({
       const bridge = createArmBridge(service, bundle.student, arm, { inspect, disclosedSources, meter, onRead: delivery.served });
       let removeInspector;
       let removeResponseInspector;
-      let pinMismatch = false;
+      let pinMismatch;
       let session;
       let failure;
       let lastAction;
@@ -304,13 +307,14 @@ export async function runCase({
       let completion = 0;
       let actionDelivery;
       let budget;
-      const inspectRequest = ({ messages }) => {
-        actionDelivery = delivery.inspect(messages);
+      const inspectRequest = (payload, meta) => {
         completion++;
+        if (meta?.routePath === '/v1/systemone' || !Array.isArray(payload?.messages)) return;
+        actionDelivery = delivery.inspect(payload.messages);
         if (audit) audit.requests.push({ turn, stage, completion, ...actionDelivery.receipt });
       };
       try {
-        if (selectedRunnerUrl || (!completeChat && !(architecture?.allowZeroCompletionTurn && !gateway))) {
+        if (selectedRunnerUrl || (!completeChat && !(architecture?.nullModel && !gateway))) {
           if (typeof gateway?.inspectRunnerRequests !== 'function' || typeof gateway?.inspectRunnerResponses !== 'function') {
             throw new Error('Evaluator gateway metering is required for HTTP execution');
           }
@@ -322,15 +326,15 @@ export async function runCase({
             inspect({ payload });
             const rolePin = meta?.roleTag === 'router' ? architecture?.roles.router : pin;
             if ((payload.reasoning_effort ?? undefined) !== (rolePin?.reasoningEffort ?? undefined)) {
-              pinMismatch = true;
+              pinMismatch = 'reasoning_pin_mismatch';
               throw new Error('Runner reasoning mode differs from the frozen configuration');
             }
-            if (architecture && (!rolePin || payload.model !== rolePin.model)) {
-              pinMismatch = true;
-              throw new Error('Runner model differs from the frozen role');
+            if (architecture && (!rolePin || payload.model !== rolePin.model || meta?.routePath !== rolePin.endpoint)) {
+              pinMismatch = 'runner_pin_mismatch';
+              throw new Error('Runner model or endpoint differs from the frozen role');
             }
             meter.request(payload, meta);
-            inspectRequest(payload);
+            inspectRequest(payload, meta);
           }, { includeRetries: Boolean(architecture) });
           removeResponseInspector = gateway.inspectRunnerResponses((response, meta) => {
             inspectCompletion(response);
@@ -356,14 +360,14 @@ export async function runCase({
           try { response = runnerSnapshot.parse(await transition()); }
           finally {
             meter.endTurn();
-            if (meter.lastTurnWasDeterministic?.()) {
-              deterministicTurns++;
-              actionDelivery = delivery.inspect([]);
-            }
             previewTrace.push(...bridge.previews.map(({ record, options, result }) => ({
               turn, stage, requestedThrough: record.requestedThrough ?? null, availabilityThrough: record.through, requestedWeeks: options.weeks ?? null,
               horizon: result.horizon, capacityPerWeek: result.capacityPerWeek,
             })));
+          }
+          if (meter.lastTurnWasDeterministic?.()) {
+            deterministicTurns++;
+            actionDelivery = delivery.inspect([]);
           }
           ({ turns, failure, messages, action: lastAction } = response);
           if (bundle.oracle.pdfLookupTarget) lookupTurns.push({ action: lastAction, delivery: actionDelivery });
@@ -474,7 +478,7 @@ export async function runCase({
           ? { kind: 'compatibility', code: 'missing_token_usage' }
           : { kind: 'budget', code: budget.failure };
       }
-      if (pinMismatch) failure = { kind: 'compatibility', code: 'reasoning_pin_mismatch' };
+      if (pinMismatch) failure = { kind: 'compatibility', code: pinMismatch };
       const beforeApproval = await calendar.events(bundle.student);
       const providerAttempts = attempts;
       observations.providerAttempts = attempts;
@@ -564,11 +568,12 @@ export async function runCase({
         const identifiers = { caseId: bundle.caseId, arm, model: pin.model, provider: pin.provider,
           engine: 'single-agent-http-v1', harness: 'eval-v2', repeat, student: bundle.student,
           studentName: bundle.calendarFixture.users[0].name, studentAliases: bundle.studentAliases ?? [],
-          modelAliases: pin.modelAliases ?? [],
+          modelAliases: [...(pin.modelAliases ?? []), ...(routerModel ? [routerModel] : [])],
           ...(architecture ? { architectureId: architecture.architectureId,
             engine: session?.engine?.name ?? architecture.architectureId,
-            architectureAliases: [...(cell.architectureIds ?? []), session?.engine?.harness, architecture.roles.router?.model,
-              architecture.allowZeroCompletionTurn && architecture.architectureId.replace(/-null$/, '')].filter(Boolean) } : {}) };
+            architectureAliases: [...(cell.architectureIds ?? []), 'state-machine-http-v1', session?.engine?.harness,
+              (architecture.nullModel || architecture.allowZeroCompletionTurn) && architecture.architectureId.replace(/-null$/, '')]
+              .filter(Boolean) } : {}) };
         try {
           const packet = buildBlindedPacket({
             messages, proposalSummary: safeProposal(finalDraft?.plan), initialProposalSummary: safeProposal(firstDraft?.plan),

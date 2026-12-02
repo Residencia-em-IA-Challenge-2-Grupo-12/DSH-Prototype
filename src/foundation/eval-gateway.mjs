@@ -324,7 +324,7 @@ export function createEvalGateway({
           try {
             inspectRunnerRequest?.(input, { ...requestMeta, retry: true, elapsedMs: performance.now() - attemptStarted });
           } catch (error) {
-            await budget.settle(reservation.id, { actualUsd: null });
+            await budget.settle(reservation.id, { actualUsd: 0, ...(route.decision ? { outputTokens: 0 } : {}) });
             return send(res, 422, { error: error.message });
           }
         }

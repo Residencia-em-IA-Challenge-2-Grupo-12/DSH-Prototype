@@ -87,6 +87,7 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
       allowed = [];
     },
     request(request, meta) {
+      if (comparisonProfile?.nullModel) reject('server_completion_limit');
       if (comparisonProfile && meta?.retry && unchecked) {
         observeCost(null, meta);
         unchecked = false;

@@ -284,12 +284,13 @@ export function buildArchitectureReport({ runs, stage }) {
           return matches.length === 1 ? quality(matches[0]) : null;
         };
         const a = score(left), b = score(right);
-        const result = a === null || b === null ? 'missing' : a > b ? 'left_win' : a < b ? 'right_win' : 'tie';
+        const result = a === null || b === null ? 'missing' :
+          a === 0 && b === 0 ? 'both_failed' : a > b ? 'left_win' : a < b ? 'right_win' : 'tie';
         return { caseId: block[0].caseId, repeat: block[0].repeat, result };
       });
       const count = result => pairs.filter(pair => pair.result === result).length;
       return { left, right, n: pairs.length - count('missing'), leftWins: count('left_win'),
-        rightWins: count('right_win'), ties: count('tie'), missing: count('missing'), pairs };
+        rightWins: count('right_win'), ties: count('tie'), bothFailed: count('both_failed'), missing: count('missing'), pairs };
     })),
   };
 }

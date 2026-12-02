@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { extname } from 'node:path';
 import { z } from 'zod';
 import { planningContextSchemaFor } from '../../cold-start-context.mjs';
 import { EVAL_EVALUATOR_ORIGIN, syntheticHttpUrl, TOOL_BRIDGE_ROUTE } from '../../foundation/eval-transport.mjs';
@@ -39,7 +40,7 @@ const evalWireRules = wireRules(actionSchema, 'eval-v2', [
   'Report requested and feasible hours for a shortfall. Use abstain_infeasible if no plan is appropriate. Set shortfall.through when the check covers only part of the requested duration.',
 ]);
 const pairedWireRules = wireRules(pairedActionSchema, 'v1', [
-  'The application has already read the workspace and calendar. The resulting tool messages carry the evidence into this request.',
+  'The application supplies workspace reads and a calendar snapshot in the conversation history.',
   'Propose the normalized planning context for separate operator review. Draft only when separately asked to use reviewed inputs.',
   'Omit weeks in the draft when the reviewed context already specifies the end date.',
 ]);
@@ -85,12 +86,19 @@ function nullDecision(locale, pdfs = []) {
   return { action: 'answer', message, ...(unread ? { unread } : {}) };
 }
 
-function createSessionState({ conversation, turns, getUsage, run }) {
+function appendUserMessage(conversation, content) {
+  const last = conversation.at(-1);
+  if (last?.role === 'user') last.content += '\n' + content;
+  else conversation.push({ role: 'user', content });
+}
+
+function createSessionState({ turns, getUsage, run }) {
   const messages = [];
   let question = null;
   let action = null;
   let busy = false;
   let failure = null;
+  let pendingContext;
   const snapshot = () => structuredClone({ messages, question, busy, error: failure?.code ?? null,
     ...(turns ? { action, turns, failure } : { usage: getUsage() }) });
 
@@ -106,7 +114,9 @@ function createSessionState({ conversation, turns, getUsage, run }) {
     busy = true;
     messages.push({ type: 'user', text: userText });
     try {
-      const { decision, asked } = await run(userText, context);
+      const turnContext = pendingContext ? { ...pendingContext, ...context } : context;
+      pendingContext = undefined;
+      const { decision, asked } = await run(userText, turnContext);
       if (asked) {
         question = { requestId: randomUUID(), questions: asked.questions };
         messages.push({ type: 'assistant', text: asked.questions.map(item => item.question).join('\n'),
@@ -144,7 +154,7 @@ function createSessionState({ conversation, turns, getUsage, run }) {
       checkQuestion(requestId);
       question = null;
       action = null;
-      conversation.push({ role: 'user', content: JSON.stringify({ cancelled: true }) });
+      pendingContext = { cancelled: true };
       return snapshot();
     },
   };
@@ -212,7 +222,7 @@ export function createStateMachineEvalSession({
     return normalizeContent(message?.content);
   }
 
-  return createSessionState({ conversation, turns, async run(userText, context) {
+  return createSessionState({ turns, async run(userText, context) {
     const turn = { completions: 0, toolAttempts: 0, inputTokens: 0, generatedTokens: 0, spendUsd: 0 };
     turns.push(turn);
     if (nullModel) {
@@ -221,16 +231,28 @@ export function createStateMachineEvalSession({
       return { decision, ...await verifyEvalDecision(decision, bridgeCall) };
     }
     const state = { ...context, ...(previousPreview ? { previousPreview } : {}) };
-    conversation.push({ role: 'user', content: Object.keys(state).length ? JSON.stringify(state) + '\n' + userText : userText });
+    appendUserMessage(conversation, Object.keys(state).length ? JSON.stringify(state) + '\n' + userText : userText);
     previousPreview = undefined;
     let repairUsed = false;
     let lookupUsed = false;
     while (turn.completions < limits.completions) {
       const content = await complete(turn);
       try {
-        const raw = parseActionJson(content);
+        let raw;
+        try { raw = parseActionJson(content); }
+        catch (error) {
+          if (arm === 'C1' && /"action"\s*:\s*"needs_lookup"/.test(content)) {
+            turn.toolAttempts++;
+            if (lookupUsed) throw new SessionFailure('budget', 'lookup_attempt_limit');
+            lookupUsed = true;
+          }
+          throw error;
+        }
         if (raw?.action === 'needs_lookup') {
-          if (arm === 'C1') turn.toolAttempts++;
+          if (arm === 'C1') {
+            turn.toolAttempts++;
+            if (lookupUsed || turn.completions >= limits.completions) throw new SessionFailure('budget', 'lookup_attempt_limit');
+          }
           if (lookupUsed || !limits.toolAttempts || turn.completions >= limits.completions) {
             throw Object.assign(new Error('Lookup unavailable'), { code: 'lookup_unavailable' });
           }
@@ -248,11 +270,12 @@ export function createStateMachineEvalSession({
         conversation.push({ role: 'assistant', content });
         return { decision, asked };
       } catch (error) {
+        if (error instanceof SessionFailure) throw error;
         if (repairUsed || turn.completions >= limits.completions) {
           throw new SessionFailure('quality', 'invalid_action_or_preview');
         }
         repairUsed = true;
-        conversation.push({ role: 'assistant', content },
+        conversation.push({ role: 'assistant', content: content || '{}' },
           { role: 'user', content: JSON.stringify({ validationError: validationError(error) }) });
       }
     }
@@ -260,29 +283,46 @@ export function createStateMachineEvalSession({
   } });
 }
 
+const supportedExtensions = new Set(['.md', '.json', '.txt', '.pdf']);
+const workspaceLimits = { depth: 6, files: 32, bytes: 200_000 };
+
 async function ingestWorkspace(bridgeCall) {
-  const delivered = [];
-  const directories = [''];
-  while (directories.length) {
-    const directory = directories.shift();
+  const history = [{ role: 'user', content: 'Load workspace and calendar evidence.' }];
+  const directories = [{ path: '', depth: 0 }];
+  async function read(args) {
+    try { return await bridgeCall('read_synthetic_file', args); }
+    catch { return { isError: true }; }
+  }
+  let files = 0;
+  let bytes = 0;
+  scan: while (directories.length) {
+    const { path: directory, depth } = directories.shift();
     const entries = await verifiedCall(bridgeCall, 'list_synthetic_files', directory ? { path: directory } : {});
     for (const entry of entries.toSorted((left, right) => left.name.localeCompare(right.name, 'en'))) {
       const path = directory ? directory + '/' + entry.name : entry.name;
-      if (entry.type === 'directory') directories.push(path);
-      else delivered.push({ method: 'read_synthetic_file', args: { path } });
+      if (entry.type === 'directory' && depth < workspaceLimits.depth) directories.push({ path, depth: depth + 1 });
+      const extension = extname(path).toLowerCase();
+      if (entry.type !== 'file' || !supportedExtensions.has(extension)) continue;
+      let args = { path };
+      let outcome = await read(args);
+      if (outcome.isError && extension === '.pdf') {
+        args = { path, pageStart: 1, pageEnd: 3 };
+        outcome = await read(args);
+      }
+      const selection = JSON.stringify({ action: 'needs_lookup', ...args });
+      const delivery = JSON.stringify({ lookupResult: outcome.isError
+        ? { isError: true, path, error: 'unreadable_file' }
+        : { isError: false, result: outcome.result } });
+      bytes += Buffer.byteLength(selection) + Buffer.byteLength(delivery);
+      if (bytes > workspaceLimits.bytes) break scan;
+      history.push({ role: 'assistant', content: selection }, { role: 'user', content: delivery });
+      if (++files >= workspaceLimits.files) break scan;
     }
   }
-  delivered.push({ method: 'list_calendar', args: {} });
-  const calls = [];
-  const results = [];
-  for (const { method, args } of delivered) {
-    const result = await verifiedCall(bridgeCall, method, args);
-    const id = `preload-${calls.length + 1}`;
-    calls.push({ id, type: 'function', function: { name: method, arguments: JSON.stringify(args) } });
-    results.push({ role: 'tool', tool_call_id: id, content: JSON.stringify({ isError: false, result }) });
-  }
-  // Encode trusted deterministic reads in the source auditor's delivery protocol.
-  return [{ role: 'assistant', content: null, tool_calls: calls }, ...results];
+  const calendar = await verifiedCall(bridgeCall, 'list_calendar', {});
+  // The source auditor reads only the first line of each lookup result.
+  appendUserMessage(history, JSON.stringify({ calendar }));
+  return history;
 }
 
 export function createStateMachinePairedSession({ student, clock, locale, model, completeChat, nullModel = false, ...bridgeOptions }) {
@@ -297,13 +337,13 @@ export function createStateMachinePairedSession({ student, clock, locale, model,
   const getUsage = () => nullModel ? { availability: 'not_applicable' } :
     observed ? { availability: 'available', inputTokens, outputTokens } : { availability: 'unknown' };
 
-  return createSessionState({ conversation, getUsage, async run(userText, context) {
+  return createSessionState({ getUsage, async run(userText, context) {
     if (nullModel) return { decision: nullDecision(locale) };
     if (!ingested) {
       conversation.push(...await ingestWorkspace(bridgeCall));
       ingested = true;
     }
-    conversation.push({ role: 'user', content: context ? JSON.stringify(context) : userText });
+    appendUserMessage(conversation, context ? JSON.stringify(context) + '\n' + userText : userText);
     const request = { model, messages: structuredClone(conversation), response_format: { type: 'json_object' },
       max_tokens: EVAL_LIMITS.generatedTokens };
     let response;

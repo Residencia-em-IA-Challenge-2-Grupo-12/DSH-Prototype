@@ -129,15 +129,16 @@ export async function startArmSession({
     }
   };
   check(common, buildOpenAITools(EVAL_TOOL_METHODS, { schemaProfile: 'eval-v2', schemaCompat, previewCandidateRequired: true }));
+  const nullModel = architecture?.nullModel === true;
   if (!runnerUrl) {
-    const complete = completeChat ?? (gateway && createOpenAICompatibleCompleter({
+    const complete = completeChat ?? (!nullModel && gateway ? createOpenAICompatibleCompleter({
       baseUrl: gateway.chatBaseUrl, apiKey: gateway.runnerToken, transport, fetchImpl,
       reasoningEffort: gateway.reasoningEffort,
-    }));
+    }) : undefined);
     return {
       ...await createSession({
         ...common, completeChat: complete && (async (request, meta) => {
-          check(request.messages, request.tools);
+          check(request, request.tools);
           if (completeChat) {
             meter?.request(request, meta);
             inspectRequest?.(request, meta);
@@ -152,7 +153,7 @@ export async function startArmSession({
           return response;
         }),
         model, schemaCompat, transport,
-        ...(architecture ? { architecture, nullModel: architecture.nullModel === true,
+        ...(architecture ? { architecture, nullModel,
           authorizeDeterministicAction: meter?.authorizeDeterministicAction } : {}),
         async bridgeCall(method, args) {
           try { return { isError: false, result: await bridge.service.agent.call(method, { ...args, student }) }; }
@@ -165,7 +166,7 @@ export async function startArmSession({
   const runner = syntheticHttpUrl(runnerUrl, {
     transport, peer: EVAL_RUNNER_ORIGIN, routes: ['/'], message: 'Invalid Eval v2 runner URL',
   });
-  const runnerToken = architecture && transport === 'loopback' ? undefined : gateway?.runnerToken;
+  const runnerToken = nullModel || (architecture && transport === 'loopback') ? undefined : gateway?.runnerToken;
   if (runnerToken && (transport !== 'compose-eval' || runner.origin !== EVAL_RUNNER_ORIGIN)) {
     throw new Error('Gateway runner credentials require the fixed Compose runner');
   }
@@ -199,6 +200,7 @@ export async function startArmSession({
     sessionId = z.string().regex(/^[\w.-]{1,128}$/).parse(started.sessionId);
     engine = started.engine;
     if (engine?.model !== model || started.schemaCompat !== schemaCompat ||
+        (nullModel && engine.nullModel !== true) ||
         (architecture && (engine.architectureId !== architecture.architectureId || !isDeepStrictEqual(engine.roles, architecture.roles)))) {
       throw Object.assign(new Error('The runner differs from the frozen pin'), { code: 'runner_pin_mismatch' });
     }

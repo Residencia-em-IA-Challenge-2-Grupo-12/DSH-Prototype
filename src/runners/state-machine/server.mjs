@@ -34,7 +34,7 @@ export async function startStateMachineServer({
     throw new Error('Invalid state-machine engine configuration');
   }
   const harness = 'state-machine-http-v1';
-  const engine = { name: engineName, revision, mode, model, harness, architectureId, roles: structuredClone(roles) };
+  const engine = { name: engineName, revision, mode, model, harness, architectureId, roles: structuredClone(roles), nullModel };
   const sessions = new Map();
   const server = createServer(async (req, res) => {
     const send = (status, payload) => {

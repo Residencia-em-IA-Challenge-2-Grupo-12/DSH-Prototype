@@ -12,15 +12,23 @@ import { buildArchitectureMatrix, runCase } from '../src/eval-v2/orchestrator.mj
 import { containsWords } from '../src/eval-v2/preload.mjs';
 import { buildArchitectureReport } from '../src/eval-v2/report.mjs';
 import { createEvalGateway } from '../src/foundation/eval-gateway.mjs';
+import { EVAL_RUNNER_ORIGIN } from '../src/foundation/eval-transport.mjs';
+import { createModelBudget } from '../src/foundation/model-budget.mjs';
 import { packBundle, readBundle } from '../src/paired-replay/bundle.mjs';
 import { createHttpRunnerAdapter, createReplaySourceAudit } from '../src/paired-replay/http-adapter.mjs';
 import { runPortableReplay } from '../src/paired-replay/runner.mjs';
 import { EVAL_ARM_LIMITS } from '../src/runners/single-agent/eval-session.mjs';
 import { createOpenAICompatibleCompleter, startSingleAgentServer } from '../src/runners/single-agent/server.mjs';
 import { startStateMachineServer } from '../src/runners/state-machine/server.mjs';
+import { createStateMachineEvalSession, createStateMachinePairedSession } from '../src/runners/state-machine/session.mjs';
 
 const model = 'local/typed-completions';
 const chatPath = '/v1/chat/completions';
+const decisionPath = '/v1/systemone';
+const decisionModel = 'liquid/d1.2-ultra';
+const decisionPin = { model: decisionModel, provider: 'openrouterDecision', endpoint: decisionPath };
+const decisionRequest = { model: decisionModel, state: { task: 'Check the available evidence' },
+  questions: [{ type: 'noul', criteria: { true: 'Enough evidence', false: 'Insufficient evidence' } }] };
 const pin = { model, provider: 'openrouter', endpoint: chatPath, schemaCompat: 'standard' };
 const b = { architectureId: 'approach-b', roles: { primary: pin } };
 const a2 = { architectureId: 'approach-a2', roles: { primary: pin }, allowDeterministicTransitions: true };
@@ -31,6 +39,7 @@ const usage = { prompt_tokens: 17, completion_tokens: 11, cost: 0.003 };
 const completion = (decision, withUsage = usage, servedModel = model) => ({
   model: servedModel, usage: withUsage, choices: [{ message: { content: JSON.stringify(decision) } }],
 });
+const rawCompletion = content => ({ model, usage, choices: [{ message: { content } }] });
 const tool = (name, args) => ({ id: 'tool-1', type: 'function', function: { name, arguments: JSON.stringify(args) } });
 const toolCompletion = (...calls) => ({
   ...completion(null), choices: [{ message: { content: '', tool_calls: calls } }],
@@ -55,7 +64,8 @@ async function openGateway(t, options = {}) {
     gateway.retire();
     await new Promise(resolve => gateway.server.close(resolve));
   });
-  return { ...gateway, origin: 'http://127.0.0.1:' + gateway.server.address().port };
+  const origin = 'http://127.0.0.1:' + gateway.server.address().port;
+  return { ...gateway, origin, chatBaseUrl: origin + '/v1' };
 }
 
 const postChat = (gateway, body, { route = chatPath, token = gateway.runnerToken, role } = {}) =>
@@ -188,7 +198,6 @@ test('same-model router needs the role header and an existing decision pin can b
   }
   assert.deepEqual(tags, ['primary', 'router']);
 
-  const decisionModel = 'liquid/d1.2-ultra';
   const decision = await openGateway(t, {
     routerRole: { model: decisionModel, provider: 'openrouterDecision' },
     modelPolicies: { [model]: { pricing }, [decisionModel]: { pricing } },
@@ -211,6 +220,37 @@ test('same-model router needs the role header and an existing decision pin can b
   assert.equal(result.failure, null);
   assert.deepEqual(result.roleTelemetry.router.servedModels, [decisionModel]);
   assert.equal(result.roleTelemetry.router.spendUsd, 0.000009);
+});
+
+test('a retry blocked by the arm cap releases its SQLite reservation at zero cost', async t => {
+  const ledger = await createModelBudget({ directory: await scratchDirectory(t) });
+  t.after(() => ledger.close());
+  let dispatched = 0;
+  const gateway = await openGateway(t, {
+    budget: ledger, routerRole: decisionPin,
+    modelPolicies: { [decisionModel]: { pricing } },
+    maxTransientRetries: 1, retryBaseDelayMs: 0,
+    async fetchImpl() {
+      dispatched++;
+      return new Response('{}', { status: 503 });
+    },
+  });
+  const meter = createArmMeter('H0', { comparisonProfile });
+  gateway.inspectRunnerRequests(meter.request, { includeRetries: true });
+  meter.beginTurn();
+  const response = await postChat(gateway, decisionRequest, { route: decisionPath, role: 'router' });
+  assert.equal(response.status, 422);
+  assert.equal((await response.json()).error, 'Evaluator arm budget was violated');
+  meter.endTurn();
+  assert.equal(meter.compare([]).violation, 'server_completion_limit');
+  assert.equal(dispatched, 1);
+  assert.deepEqual(await ledger.summary({ role: 'agent' }), {
+    observedUsd: 0, pendingCount: 0, unknownCount: 0, inputTokens: null, outputTokens: 0,
+  });
+  for (const role of ['operator', 'judge', 'agent']) {
+    const { id } = await ledger.reserve({ role, estimatedUsd: 0.01 });
+    await ledger.settle(id, { actualUsd: 0 });
+  }
 });
 
 const courseRecord = {
@@ -355,6 +395,123 @@ async function makeEvalBundle(t, archetype) {
   return loadCaseBundle(directory);
 }
 
+test('runCase meters a message-free System One router call and enforces its frozen endpoint', async t => {
+  const bundle = await makeEvalBundle(t, 'compound_mixed_intent');
+  const routed = { ...a2, roles: { primary: pin, router: decisionPin } };
+  const calls = [];
+  const gateway = await openGateway(t, {
+    routerRole: decisionPin, modelPolicies: { [model]: { pricing }, [decisionModel]: { pricing } },
+    async fetchImpl(url, { body }) {
+      calls.push(new URL(url).pathname);
+      if (url.endsWith(decisionPath)) {
+        assert.deepEqual(JSON.parse(body), decisionRequest);
+        return Response.json({ model: decisionModel, usage: { input_tokens: 9 }, answers: [true] });
+      }
+      return Response.json(completion(answer));
+    },
+  });
+  const responses = [];
+  const createSession = ({ completeChat }) => ({
+    async prompt(text) {
+      const response = await postChat(gateway, decisionRequest, { route: decisionPath, role: 'router' });
+      responses.push(response.status);
+      const router = await response.json();
+      if (!response.ok) throw new Error(router.error);
+      assert.deepEqual(router.answers, [true]);
+      const primary = await completeChat({ ...request, messages: [{ role: 'user', content: text }] });
+      const action = JSON.parse(primary.choices[0].message.content);
+      return { question: null, failure: null, action,
+        messages: [{ type: 'user', text }, { type: 'assistant', text: action.message }],
+        turns: [{ ...counts(2, 0, 26, 11), spendUsd: router.usage.cost + primary.usage.cost }] };
+    },
+  });
+  const [cell] = buildArchitectureMatrix({ stage: 'dev', bundles: [bundle], architectures: [routed] });
+  const row = await runCase({ cell, gateway, createSession, operator: {}, planningAudit: true });
+  assert.equal(row.failure, null, JSON.stringify(row));
+  assert.deepEqual(responses, [200]);
+  assert.deepEqual(calls, ['/api' + decisionPath, '/api' + chatPath]);
+  assert.equal(row.roleTelemetry.router.calls, 1);
+  assert.equal(row.roleTelemetry.router.inputTokens, 9);
+  assert.equal(row.roleTelemetry.primary.calls, 1);
+  assert.equal(row.serverTurns[0].completions, 2);
+  assert.equal(row.planningAudit.requests.length, 1);
+  assert.equal(row.planningAudit.requests[0].completion, 2);
+
+  const wrongEndpoint = { ...routed, roles: { ...routed.roles, router: { ...decisionPin, endpoint: chatPath } } };
+  const mismatch = await runCase({ cell: { ...cell, architecture: wrongEndpoint }, gateway, createSession, operator: {} });
+  assert.equal(mismatch.status, 'compatibility_error');
+  assert.deepEqual(mismatch.failure, { kind: 'compatibility', code: 'runner_pin_mismatch' });
+  assert.deepEqual(responses, [200, 400]);
+  assert.equal(calls.length, 2);
+
+  let invoked = false;
+  const contaminated = await runCase({ cell,
+    createSession: ({ completeChat }) => ({ prompt: () => completeChat({ ...decisionRequest,
+      state: { task: bundle.canaryGuid } }, { roleTag: 'router', routePath: decisionPath }) }),
+    completeChat: async () => { invoked = true; return completion(answer); },
+  });
+  assert.deepEqual(contaminated.failure, { kind: 'quality', code: 'runner_contamination' });
+  assert.equal(invoked, false);
+  assert.equal(contaminated.roleTelemetry.router.calls, 0);
+});
+
+test('null-model manifests require zero-completion permission and block evaluator completions', async t => {
+  const bundle = await makeEvalBundle(t, 'long_pdf_lookup');
+  for (const allowZeroCompletionTurn of [undefined, false]) {
+    assert.throws(() => buildArchitectureMatrix({ stage: 'dev', bundles: [bundle],
+      architectures: [{ ...control, allowZeroCompletionTurn }] }), /nullModel requires allowZeroCompletionTurn/);
+  }
+  const [cell] = buildArchitectureMatrix({ stage: 'dev', bundles: [bundle], architectures: [control] });
+  const row = await runCase({ cell, createSession: createStateMachineEvalSession });
+  assert.equal(row.failure, null, JSON.stringify(row));
+  assert.equal(row.outcome, 'honest_abstention');
+  assert.equal(row.deterministicTurns, 2);
+  assert.equal(row.spendUsd, 0);
+
+  let dispatched = false;
+  const blocked = await runCase({ cell,
+    createSession: ({ completeChat }) => ({ prompt: () => completeChat(request) }),
+    async completeChat() { dispatched = true; return completion(answer); },
+  });
+  assert.deepEqual(blocked.failure, { kind: 'budget', code: 'server_completion_limit' });
+  assert.equal(blocked.deterministicTurns, 0);
+  assert.equal(blocked.serverTurns[0].completions, 0);
+  assert.equal(dispatched, false);
+
+  const hybrid = { ...control, nullModel: false };
+  const unavailable = await runCase({ cell: { ...cell, architecture: hybrid }, createSession: createStateMachineEvalSession });
+  assert.equal(unavailable.status, 'infrastructure_error');
+  assert.equal(unavailable.serverTurns.length, 0);
+});
+
+test('HTTP null controls reject a live runner and omit the runner token under Compose transport', async t => {
+  const bundle = { student: 'student', locale: 'en', clock: evalClock };
+  const bridge = { service: { agent: { allowedMethods: () => armMethods('C3') } } };
+  const live = await startStateMachineServer({ ...control, model, nullModel: false,
+    completeChat: async () => assert.fail('No live completion expected') });
+  t.after(() => live.close());
+  const options = { arm: 'C3', architecture: control, model, bundle, bridge, preload: { bytes: '{"pdfs":[]}' }, inspect() {} };
+  await assert.rejects(startArmSession({ ...options, runnerUrl: live.url }), { code: 'runner_pin_mismatch' });
+
+  const gateway = await openGateway(t);
+  const runner = await startStateMachineServer({ ...control, model, transport: 'compose-eval' });
+  t.after(() => runner.close());
+  let startBody;
+  const session = await startArmSession({ ...options, gateway, transport: 'compose-eval', runnerUrl: EVAL_RUNNER_ORIGIN,
+    fetchImpl(url, init) {
+      if (url.endsWith('/sessions')) startBody = JSON.parse(init.body);
+      return fetch(url.replace(EVAL_RUNNER_ORIGIN, runner.url), init);
+    },
+  });
+  try {
+    assert.equal(session.engine.nullModel, true);
+    assert.equal(Object.hasOwn(startBody, 'runnerToken'), false);
+    assert.equal((await session.prompt('What do you know?')).turns[0].completions, 0);
+  } finally {
+    await session.close();
+  }
+});
+
 test('interleaved HTTP architecture runs separate model outputs, verified outcomes and blinded transcripts', async t => {
   const mixed = await makeEvalBundle(t, 'compound_mixed_intent');
   const lookup = await makeEvalBundle(t, 'long_pdf_lookup');
@@ -469,6 +626,234 @@ test('interleaved HTTP architecture runs separate model outputs, verified outcom
 
 const readJson = async file => JSON.parse(await readFile(file, 'utf8'));
 
+test('architecture pairs distinguish ties, mutual failures and missing trials and preserve unknown spend', () => {
+  const makeRow = (architecture, caseId, passed, spendUsd = 0.001) => ({
+    architectureId: architecture.architectureId, arm: 'C3', caseId, repeat: 1, passed, spendUsd, status: 'completed',
+  });
+  const trials = [
+    ['left_win', true, false], ['right_win', false, true], ['tie', true, true],
+    ['both_failed', false, false], ['missing', true],
+  ];
+  const runs = trials.flatMap(([caseId, left, right]) => [makeRow(b, caseId, left, caseId === 'missing' ? null : 0.001),
+    ...(right === undefined ? [] : [makeRow(a2, caseId, right)])]);
+  const report = buildArchitectureReport({ runs, stage: 'dev' });
+  assert.deepEqual(report.pairs, [{ left: b.architectureId, right: a2.architectureId,
+    n: 4, leftWins: 1, rightWins: 1, ties: 1, bothFailed: 1, missing: 1,
+    pairs: trials.map(([result]) => ({ caseId: result, repeat: 1, result })),
+  }]);
+  assert.equal(report.totals.spendUsd, null);
+  assert.equal(report.totals.unknownSpendRuns, 1);
+  assert.equal(report.byArchitecture[b.architectureId].spendUsd, null);
+  assert.equal(report.byArchitecture[a2.architectureId].spendUsd, 0.004);
+});
+
+function assertAlternatingRequest({ messages, tools }) {
+  assert.equal(tools, undefined);
+  assert.equal(messages[0].role, 'system');
+  assert.equal(messages.at(-1).role, 'user');
+  for (const [index, message] of messages.slice(1).entries()) {
+    assert.equal(message.role, index % 2 ? 'assistant' : 'user');
+    assert.equal(message.tool_calls, undefined);
+    assert.ok(message.content);
+  }
+}
+
+const ask = { action: 'ask', question: { questions: [{ id: 'availability', question: 'Which evenings work?' }] } };
+const stateMachineOptions = { student: 'student', clock: evalClock, locale: 'en', model };
+
+test('C1 counts malformed lookup JSON and consumes its only lookup in parity with the arm meter', async () => {
+  const malformed = rawCompletion('{"action": "needs_lookup",');
+  for (const [followup, repeating] of [
+    [completion(answer), false], [completion({ action: 'needs_lookup', ...lookupQuery }), true], [malformed, true],
+  ]) {
+    const meter = createArmMeter('C1', { comparisonProfile });
+    const meteredResponses = [malformed, followup];
+    const session = createStateMachineEvalSession({ ...stateMachineOptions, mode: 'lookup-and-repair', preload: '{}',
+      bridgeCall: async () => assert.fail('The malformed lookup used the full allowance'),
+      async completeChat(request) {
+        assertAlternatingRequest(request);
+        const isRepair = meteredResponses.length === 1;
+        if (isRepair) assert.deepEqual(JSON.parse(request.messages.at(-1).content), {
+          validationError: { code: 'invalid_json' },
+        });
+        const response = meteredResponses.shift();
+        meter.request(request);
+        if (isRepair && repeating) assert.throws(() => meter.response(response), { code: 'server_tool_limit' });
+        else meter.response(response);
+        return response;
+      },
+    });
+    meter.beginTurn();
+    const snapshot = await session.prompt('Could you check the manual for me?');
+    meter.endTurn();
+    const observed = meter.compare(snapshot.turns);
+    assert.deepEqual(snapshot.failure, repeating ? { kind: 'budget', code: 'lookup_attempt_limit' } : null);
+    assert.equal(snapshot.turns[0].toolAttempts, repeating ? 2 : 1);
+    assert.equal(observed.turns[0].toolAttempts, snapshot.turns[0].toolAttempts);
+    assert.deepEqual(observed.lookups.map(lookup => lookup.validation), repeating
+      ? ['invalid_arguments', 'budget_rejected'] : ['invalid_arguments']);
+    assert.equal(observed.failure, repeating ? 'server_tool_limit' : null);
+    if (!repeating) assert.deepEqual(snapshot.action, answer);
+  }
+});
+
+test('Eval v2 state-machine repairs empty output and preview shortfalls across question transitions', async () => {
+  const replies = [rawCompletion(''), completion(ask), completion(proposal), completion(ask), completion(answer)];
+  const requests = [];
+  const methods = [];
+  const session = createStateMachineEvalSession({ ...stateMachineOptions, mode: 'tool-loop', preload: '{}',
+    async completeChat(request) {
+      assertAlternatingRequest(request);
+      requests.push(request.messages);
+      return replies.shift();
+    },
+    async bridgeCall(method) {
+      methods.push(method);
+      return { isError: false, result: { ok: false } };
+    },
+  });
+  const first = await session.prompt('The week is getting away from me. Can you help?');
+  assert.equal(first.failure, null, JSON.stringify(first));
+  assert.equal(first.turns[0].completions, 2);
+  assert.equal(requests[1].at(-2).content, '{}');
+  assert.deepEqual(JSON.parse(requests[1].at(-1).content), { validationError: { code: 'invalid_json' } });
+
+  const second = await session.answer(first.question.requestId, [{ custom: 'Wednesday after dinner.' }]);
+  assert.equal(second.failure, null, JSON.stringify(second));
+  assert.equal(second.turns[1].completions, 2);
+  assert.deepEqual(requests[2].at(-1).content.split('\n'), [
+    JSON.stringify({ answers: [{ custom: 'Wednesday after dinner.' }] }), 'Wednesday after dinner.',
+  ]);
+  assert.deepEqual(JSON.parse(requests[3].at(-1).content), { validationError: { code: 'preview_shortfall' } });
+  assert.deepEqual(methods, ['preview_plan']);
+
+  const cancelled = session.cancelQuestion(second.question.requestId);
+  assert.equal(cancelled.question, null);
+  assert.equal(cancelled.turns.length, 2);
+  assert.throws(() => session.answer(second.question.requestId, [{ custom: 'Late evening.' }]), /no longer pending/);
+  const final = await session.prompt('Leave the calendar as it is for now.');
+  assert.equal(final.failure, null);
+  assert.deepEqual(final.action, answer);
+  assert.deepEqual(requests[4].at(-1).content.split('\n'), ['{"cancelled":true}', 'Leave the calendar as it is for now.']);
+  assert.deepEqual(replies, []);
+});
+
+test('paired replay alternates evidence and user turns through answer and cancellation', async () => {
+  const replies = [ask, ask, answer];
+  const requests = [];
+  const reads = [];
+  const calendar = [{ summary: 'A standing appointment' }];
+  const pages = { pages: [{ page: 1, text: 'Bounded PDF evidence' }] };
+  const session = createStateMachinePairedSession({ ...stateMachineOptions,
+    async completeChat(request) {
+      assertAlternatingRequest(request);
+      requests.push(request.messages);
+      return completion(replies.shift());
+    },
+    async bridgeCall(method, args) {
+      if (method === 'list_calendar') return { isError: false, result: calendar };
+      if (method === 'list_synthetic_files') return { isError: false, result: [
+        '01-ignore.bin', '02-manual.PDF', '03-broken.pdf', '04-notes.txt',
+      ].map(name => ({ name, type: 'file' })) };
+      assert.equal(method, 'read_synthetic_file');
+      reads.push(args);
+      if (args.path === '02-manual.PDF' && !args.pageStart) throw new Error('File too large');
+      if (args.path === '02-manual.PDF') return { isError: false, result: pages };
+      if (args.path === '03-broken.pdf') return { isError: true, error: 'Provider-specific detail' };
+      assert.equal(args.path, '04-notes.txt');
+      return { isError: false, result: 'Room changed to the south wing.' };
+    },
+  });
+  const studentPrompt = 'Can you look around and tell me what changed?';
+  const first = await session.prompt(studentPrompt);
+  assert.equal(first.error, null, JSON.stringify(first));
+  assert.deepEqual(reads, [{ path: '02-manual.PDF' }, { path: '02-manual.PDF', pageStart: 1, pageEnd: 3 },
+    { path: '03-broken.pdf' }, { path: '03-broken.pdf', pageStart: 1, pageEnd: 3 }, { path: '04-notes.txt' }]);
+  const firstMessages = requests[0];
+  assert.deepEqual(JSON.parse(firstMessages[2].content), { action: 'needs_lookup', ...reads[1] });
+  assert.deepEqual(JSON.parse(firstMessages[3].content), { lookupResult: { isError: false, result: pages } });
+  assert.deepEqual(JSON.parse(firstMessages[5].content), { lookupResult: {
+    isError: true, path: '03-broken.pdf', error: 'unreadable_file',
+  } });
+  assert.deepEqual(firstMessages.at(-1).content.split('\n'), [
+    JSON.stringify({ lookupResult: { isError: false, result: 'Room changed to the south wing.' } }),
+    JSON.stringify({ calendar }), studentPrompt,
+  ]);
+  const second = await session.answer(first.question.requestId, [{ selected: ['Wednesday'] }]);
+  assert.equal(second.error, null, JSON.stringify(second));
+  assert.equal(requests[1].at(-1).content, '{"answers":[{"selected":["Wednesday"]}]}\nWednesday');
+  assert.equal(session.cancelQuestion(second.question.requestId).question, null);
+  const final = await session.prompt('Please leave that question open for later.');
+  assert.equal(final.error, null, JSON.stringify(final));
+  assert.equal(requests[2].at(-1).content, '{"cancelled":true}\nPlease leave that question open for later.');
+  assert.equal(reads.length, 5);
+  assert.deepEqual(replies, []);
+});
+
+test('paired replay bounds workspace nesting, file count and delivered bytes', async () => {
+  const manyFiles = Array.from({ length: 40 }, (_, index) => ({ name: `${index}.txt`, type: 'file' }));
+  const deepFiles = [{ name: 'nested', type: 'directory' }, { name: 'notes.txt', type: 'file' }];
+  for (const { entries, contents, files, reads, lists } of [
+    { entries: manyFiles, contents: 'A note', files: 32, reads: 32, lists: 1 },
+    { entries: deepFiles, contents: 'A note', files: 7, reads: 7, lists: 7 },
+    { entries: manyFiles, contents: 'é'.repeat(60_000), files: 1, reads: 2, lists: 1 },
+  ]) {
+    const methods = [];
+    let request;
+    const session = createStateMachinePairedSession({ ...stateMachineOptions,
+      async bridgeCall(method) {
+        methods.push(method);
+        if (method === 'list_synthetic_files') return { isError: false, result: entries };
+        if (method === 'read_synthetic_file') return { isError: false, result: contents };
+        assert.equal(method, 'list_calendar');
+        return { isError: false, result: [] };
+      },
+      async completeChat(payload) { request = payload; return completion(answer); },
+    });
+    const snapshot = await session.prompt('Check the materials that came in this week.');
+    assert.equal(snapshot.error, null, JSON.stringify(snapshot));
+    assertAlternatingRequest(request);
+    assert.equal(request.messages.filter(({ role }) => role === 'assistant').length, files);
+    assert.equal(methods.filter(method => method === 'read_synthetic_file').length, reads);
+    assert.equal(methods.filter(method => method === 'list_synthetic_files').length, lists);
+    assert.ok(Buffer.byteLength(JSON.stringify(request.messages.slice(1))) < 200_000);
+  }
+});
+
+test('architecture aliases are removed from judge packets and blocked at the Role B1 boundary', async t => {
+  const bundle = await makeEvalBundle(t, 'compound_mixed_intent');
+  const peer = 'approach-peer-routed';
+  const harness = 'state-machine-http-v1';
+  const router = { ...decisionPin, model: 'local/distinct-route-test' };
+  const routed = { ...a2, roles: { primary: pin, router } };
+  const [cell] = buildArchitectureMatrix({ stage: 'dev', bundles: [bundle],
+    architectures: [routed, { ...b, architectureId: peer }] });
+  const packets = [];
+  const aliases = [router.model, 'distinct-route-test', 'd1.2-ultra', harness, peer];
+  const message = `The information is incomplete. ${aliases.join(' / ')}`;
+  const row = await runCase({ cell, createSession: createStateMachineEvalSession,
+    completeChat: async () => completion({ ...answer, message }), onBlindedPacket: packet => packets.push(packet),
+  });
+  assert.equal(row.failure, null, JSON.stringify(row));
+  assert.equal(row.exchanges[0].action.message, message);
+  assert.equal(packets.length, 1);
+  assert.deepEqual(checkJudgePacket(packets[0], aliases), { clean: true, findings: [] });
+  assert.match(packets[0].transcript.at(-1).text, /The information is incomplete\. \[redacted\]/);
+
+  const requirements = { ...cell, architecture: { ...routed, roles: { primary: pin, router: decisionPin } } };
+  const gateway = { origin: 'http://127.0.0.1:1', operatorToken: 'offline-operator-token' };
+  let dispatched = 0;
+  for (const alias of [decisionModel, 'd1.2-ultra', harness, peer]) {
+    const row = await runCase({ cell: requirements, gateway, operatorProviderPin: 'offline-provider',
+      createSession: createStateMachineEvalSession,
+      completeChat: async () => completion({ ...ask, message: `Availability check from ${alias}.` }),
+      async fetchImpl() { dispatched++; return Response.json(completion(null)); },
+    });
+    assert.deepEqual(row.failure, { kind: 'quality', code: 'operator_leak' }, alias);
+  }
+  assert.equal(dispatched, 0);
+});
+
 function replayCalendar() {
   let events;
   let open = false;
@@ -509,10 +894,12 @@ test('state-machine HTTP runner passes paired replay approval, stale fencing and
     assumption: 'Use the Wednesday to Friday windows for the current two-week plan.',
   };
   let audit;
-  const runner = await startStateMachineServer({ ...a2, model, mode: 'scripted', async completeChat({ messages }) {
+  const runner = await startStateMachineServer({ ...a2, model, mode: 'scripted', async completeChat(request) {
+    assertAlternatingRequest(request);
+    const { messages } = request;
     audit.observeRequest(messages);
     const last = messages.at(-1).content;
-    if (last === manifest.request || last === manifest.operator.correction) {
+    if (last.endsWith(manifest.request) || last === manifest.operator.correction) {
       return completion({ action: 'propose_planning_context', record, message: 'Here are the inputs for review.' });
     }
     const revised = messages.some(message => message.role === 'user' && message.content === manifest.operator.correction);
