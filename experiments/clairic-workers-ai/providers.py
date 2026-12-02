@@ -377,7 +377,7 @@ def usage_and_charge(arm, response):
 
 
 def truncation(arm, response):
-    if arm.cloudflare:
+    if arm.cloudflare or arm.backend == "openrouter_extractions":
         value = response.get("truncated")
         return value if type(value) is bool else None
     if arm.model == "poppler_rules":

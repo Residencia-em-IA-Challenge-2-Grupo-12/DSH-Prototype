@@ -717,6 +717,12 @@ class V2ProviderTests(OfflineTest):
         self.assertEqual(providers.usage_and_charge(schematron, partial)[1:], (None, "unavailable"))
         self.assertEqual(providers.usage_and_charge(liquid, partial)[1:], (Decimal("0.00002"), "token_pricing"))
 
+    def test_openrouter_extractions_reads_boolean_truncated_flag(self):
+        arm = providers.V2_ARMS["liquid_d12_text"]
+        self.assertIs(providers.truncation(arm, {"truncated": True}), True)
+        self.assertIs(providers.truncation(arm, {"truncated": False}), False)
+        self.assertIsNone(providers.truncation(arm, {}))
+
 
 class V2ScoringTests(OfflineTest):
     def named_answers(self, case, **deadline):
