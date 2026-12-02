@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { planningContextSchemaFor } from '../../cold-start-context.mjs';
-import { buildOpenAITools, buildSystemPrompt, parseAskUserQuestionArgs } from './tool-definitions.mjs';
+import {
+  buildOpenAITools, buildSystemPrompt, checkPlanOptions, parseAskUserQuestionArgs, planOptionFields, PLAN_OPTIONS_CONFLICT,
+} from './tool-definitions.mjs';
 import { callToolBridge, normalizeContent } from './agent-loop.mjs';
 import { EVAL_EVALUATOR_ORIGIN, syntheticHttpUrl, TOOL_BRIDGE_ROUTE } from '../../foundation/eval-transport.mjs';
 import { evalTokenUsage } from '../../foundation/eval-usage.mjs';
@@ -37,6 +39,14 @@ export function parseActionJson(content) {
   const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\n?\s*```$/i.exec(trimmed);
   return JSON.parse(fenced ? fenced[1].trim() : trimmed);
 }
+export function parseEvalActionResponse(content, recognizeLookup) {
+  try {
+    const raw = parseActionJson(content);
+    return { raw, lookup: recognizeLookup && raw?.action === 'needs_lookup' };
+  } catch (error) {
+    return { error, lookup: recognizeLookup && /"action"\s*:\s*"needs_lookup"/.test(content) };
+  }
+}
 export const EVAL_MODES = Object.freeze(['single-completion', 'lookup-and-repair', 'tool-loop']);
 export const EVAL_TOOL_METHODS = Object.freeze([
   'list_synthetic_files', 'read_synthetic_file', 'list_calendar', 'preview_plan', 'propose_planning_context',
@@ -57,10 +67,10 @@ export const planOptionsSchema = z.strictObject({
   weeks: z.number().int().min(1).max(16).optional().describe('Used when the reviewed record does not specify requestedThrough.'),
   avoidDates: z.array(z.iso.date()).max(112).optional(),
   preferredPeriod: z.enum(['morning', 'afternoon', 'evening']).optional(),
-  focusCourse: z.string().min(1).max(120).optional(),
-  allocation: z.literal('course-coverage').optional(),
-});
-export const candidateSchema = planOptionsSchema.extend({ record });
+  ...planOptionFields,
+}).superRefine(checkPlanOptions);
+export const candidateSchema = planOptionsSchema.safeExtend({ record });
+export const proposalRecordSchema = z.strictObject({ record });
 const citation = z.strictObject({ path: source, page, quote: z.string().trim().min(8).max(450) });
 const shortfall = z.strictObject({
   requestedHours: z.number().int().min(1).max(20), feasibleHours: z.number().int().min(0).max(20),
@@ -91,7 +101,7 @@ const WIRE_RULES = [
 const CAPABILITIES = [
   '',
   'You may request a single PDF lookup before your final action using {"action":"needs_lookup","path":"…","pageStart":1,"pageEnd":3}.',
-  'Workspace files and calendar events are already preloaded above. Use optional tools only when needed beyond the preload (at most 3 tool calls per turn), then finish with one JSON action matching the schema. Ask clarifying questions using the JSON ask action or a standalone ask_user_question call.',
+  'Workspace files and calendar events are already preloaded above. Use optional tools only when needed beyond the preload (at most 3 tool calls per turn), then finish with one JSON action matching the schema. Native propose_planning_context requires a prior preview_plan of the exact unchanged record in this turn. Preview any edited record again. Finishing with JSON action "propose" previews and stages automatically. Ask clarifying questions using the JSON ask action or a standalone ask_user_question call.',
 ];
 
 class TurnError extends Error {
@@ -113,12 +123,14 @@ function safeUpstreamDetail(error) {
   return undefined;
 }
 
-function safeFailureDetail(error) {
+export function safeFailureDetail(error) {
   if (error instanceof SyntaxError) return 'json_parse';
   if (error instanceof z.ZodError) {
+    if (error.issues.some(issue => issue.message === PLAN_OPTIONS_CONFLICT)) return PLAN_OPTIONS_CONFLICT;
     return ('zod:' + error.issues.slice(0, 3).map(issue => `${issue.path.join('.') || 'root'}:${issue.code}`).join(',')).slice(0, 200);
   }
   const msg = String(error?.message ?? '');
+  if (msg.includes(PLAN_OPTIONS_CONFLICT)) return PLAN_OPTIONS_CONFLICT;
   if (msg.includes('shortfall')) return 'preview_shortfall';
   if (msg.includes('citation') || msg.includes('disclosed') || msg.includes('quote')) return 'citation_error';
   if (msg.includes('PDF') || msg.includes('pages')) return 'lookup_error';
@@ -222,7 +234,6 @@ export function createEvalSession({
     turns.push(turn);
     busy = true;
     let repairUsed = false;
-    let lookupUsed = false;
     if (replies) question = null;
     visible('user', userText);
     const context = Object.keys(pendingContext).length ? JSON.stringify(pendingContext) + '\n' : '';
@@ -302,24 +313,14 @@ export function createEvalSession({
         }
 
         try {
-          let raw;
-          try { raw = parseActionJson(content); }
-          catch (error) {
-            if (modeIndex === 1 && /"action"\s*:\s*"needs_lookup"/.test(content)) {
-              turn.toolAttempts++;
-              if (lookupUsed) throw new TurnError('budget', 'lookup_attempt_limit');
-              lookupUsed = true;
-            }
-            throw error;
+          const { raw, error, lookup } = parseEvalActionResponse(content, toolLimit > 0 && !nativeTools);
+          if (lookup && (++turn.toolAttempts > toolLimit || turn.completions >= completionLimit)) {
+            throw new TurnError('budget', 'lookup_attempt_limit');
           }
-          if (raw?.action === 'needs_lookup' && modeIndex === 1) {
-            turn.toolAttempts++;
-            if (lookupUsed || turn.toolAttempts > toolLimit || turn.completions >= completionLimit) {
-              throw new TurnError('budget', 'lookup_attempt_limit');
-            }
-            lookupUsed = true;
+          if (error) throw error;
+          if (lookup) {
             const { action: _action, ...selection } = raw;
-            const rejectedLookup = 'PDF lookup rejected. This used the lookup for this turn. Answer using disclosed evidence or state that the relevant page is unread.';
+            const rejectedLookup = 'PDF lookup rejected. This used one lookup attempt. Answer using disclosed evidence or state that the relevant page is unread.';
             let query;
             try { query = parseEvalLookup(selection); }
             catch { throw new Error(rejectedLookup + ' Select one to three consecutive pages of a PDF.'); }
@@ -341,7 +342,8 @@ export function createEvalSession({
           }
           repairUsed = true;
           conversation.push({ role: 'assistant', content: content || '{}', ...reasoning });
-          userMessage(JSON.stringify({ repair: error.message.slice(0, 2000) }));
+          const detail = safeFailureDetail(error);
+          userMessage(JSON.stringify({ repair: detail === PLAN_OPTIONS_CONFLICT ? detail : error.message.slice(0, 2000) }));
         }
       }
       if (!action && !question) throw new TurnError('budget', 'no_final_response');

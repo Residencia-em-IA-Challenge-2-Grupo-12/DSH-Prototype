@@ -7,9 +7,9 @@ import { evalTokenUsage } from '../../foundation/eval-usage.mjs';
 import { callToolBridge, normalizeContent } from '../single-agent/agent-loop.mjs';
 import {
   actionSchema, completionUsage, estimatedInputTokens, EVAL_ARM_LIMITS, EVAL_LIMITS, EVAL_MODES,
-  parseActionJson, parseEvalLookup, planOptionsSchema,
+  parseActionJson, parseEvalActionResponse, parseEvalLookup, planOptionsSchema, safeFailureDetail,
 } from '../single-agent/eval-session.mjs';
-import { buildOpenAITools, buildSystemPrompt, parseAskUserQuestionArgs } from '../single-agent/tool-definitions.mjs';
+import { buildOpenAITools, buildSystemPrompt, parseAskUserQuestionArgs, PLAN_OPTIONS_CONFLICT } from '../single-agent/tool-definitions.mjs';
 
 const text = z.string().trim().min(1).max(4000);
 const answersSchema = z.array(z.strictObject({
@@ -57,9 +57,11 @@ class SessionFailure extends Error {
 function validationError(error) {
   if (error instanceof SyntaxError) return { code: 'invalid_json' };
   if (error instanceof z.ZodError) {
-    return { code: 'invalid_action', issues: error.issues.slice(0, 6).map(({ code, path }) => ({ code, path })) };
+    const detail = safeFailureDetail(error);
+    return { code: 'invalid_action', issues: error.issues.slice(0, 6).map(({ code, path }) => ({ code, path })),
+      ...(detail === PLAN_OPTIONS_CONFLICT ? { detail } : {}) };
   }
-  return { code: error.code ?? 'invalid_arguments' };
+  return { code: error.code ?? 'invalid_arguments', ...(error.detail ? { detail: error.detail } : {}) };
 }
 
 function configuredBridge({ bridgeCall, toolBridge, transport = 'loopback' }) {
@@ -73,7 +75,11 @@ function configuredBridge({ bridgeCall, toolBridge, transport = 'loopback' }) {
 
 async function verifiedCall(bridgeCall, method, args) {
   const outcome = await bridgeCall(method, args);
-  if (outcome.isError) throw Object.assign(new Error('Bridge rejected the action'), { code: method + '_rejected' });
+  if (outcome.isError) {
+    throw Object.assign(new Error('Bridge rejected the action'), {
+      code: method + '_rejected', detail: safeFailureDetail(new Error(outcome.error)),
+    });
+  }
   return outcome.result;
 }
 
@@ -183,7 +189,8 @@ export function createStateMachineEvalSession({
   const limits = EVAL_ARM_LIMITS[arm];
   const shared = buildSystemPrompt({ student, clock, locale, schemaProfile: 'eval-v2', trustedDraft: true });
   const conversation = [{ role: 'system',
-    content: `${shared}\n${evalWireRules}\n--- PRELOAD ---\n${preload}\n--- CAPABILITIES ---\n${limits.toolAttempts ? lookupRule : ''}` }];
+    content: `${shared}\n${evalWireRules}\n--- PRELOAD ---\n${preload}\n--- CAPABILITIES ---\n${limits.toolAttempts
+      ? `You have up to ${limits.toolAttempts} lookup attempts per turn. Reserve the final completion for your JSON decision. ${lookupRule}` : ''}` }];
   const turns = [];
   const pdfs = nullModel ? JSON.parse(preload).pdfs : undefined;
   let previousPreview;
@@ -234,32 +241,17 @@ export function createStateMachineEvalSession({
     appendUserMessage(conversation, Object.keys(state).length ? JSON.stringify(state) + '\n' + userText : userText);
     previousPreview = undefined;
     let repairUsed = false;
-    let lookupUsed = false;
     while (turn.completions < limits.completions) {
       const content = await complete(turn);
       try {
-        let raw;
-        try { raw = parseActionJson(content); }
-        catch (error) {
-          if (arm === 'C1' && /"action"\s*:\s*"needs_lookup"/.test(content)) {
-            turn.toolAttempts++;
-            if (lookupUsed) throw new SessionFailure('budget', 'lookup_attempt_limit');
-            lookupUsed = true;
-          }
-          throw error;
+        const { raw, error, lookup } = parseEvalActionResponse(content, limits.toolAttempts > 0);
+        if (lookup && (++turn.toolAttempts > limits.toolAttempts || turn.completions >= limits.completions)) {
+          throw new SessionFailure('budget', 'lookup_attempt_limit');
         }
-        if (raw?.action === 'needs_lookup') {
-          if (arm === 'C1') {
-            turn.toolAttempts++;
-            if (lookupUsed || turn.completions >= limits.completions) throw new SessionFailure('budget', 'lookup_attempt_limit');
-          }
-          if (lookupUsed || !limits.toolAttempts || turn.completions >= limits.completions) {
-            throw Object.assign(new Error('Lookup unavailable'), { code: 'lookup_unavailable' });
-          }
-          lookupUsed = true;
+        if (error) throw error;
+        if (lookup) {
           const { action: _action, ...selection } = raw;
           const query = parseEvalLookup(selection);
-          if (arm !== 'C1') turn.toolAttempts++;
           const result = await verifiedCall(bridgeCall, 'read_synthetic_file', query);
           conversation.push({ role: 'assistant', content }, { role: 'user', content: JSON.stringify({ lookupResult: result }) });
           continue;

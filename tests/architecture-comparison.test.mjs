@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createArmMeter } from '../src/eval-v2/arm-meter.mjs';
-import { ARMS, armMethods, startArmSession } from '../src/eval-v2/arms.mjs';
+import { ARMS, armMethods, createArmBridge, startArmSession } from '../src/eval-v2/arms.mjs';
 import { loadCaseBundle } from '../src/eval-v2/case-schema.mjs';
 import { checkJudgePacket, detectRunnerPlannerCopy } from '../src/eval-v2/contamination.mjs';
 import { buildArchitectureMatrix, runCase } from '../src/eval-v2/orchestrator.mjs';
@@ -101,7 +101,7 @@ test('legacy arms retain their strict tool authorization, shared limits, and row
   assert.equal(c1.compare([counts(1, 1)]).failure, null);
   const c3 = createArmMeter('C3');
   c3.beginTurn();
-  c3.request({ ...request, tools: [{ type: 'function' }] });
+  c3.request({ ...request, tools: [tool('list_calendar', {})] });
   c3.response(toolCompletion(tool('list_calendar', {})));
   assert.doesNotThrow(() => c3.bridge('list_calendar', {}));
   c3.endTurn();
@@ -268,7 +268,7 @@ test('deterministic inspection shares native attempt limits and never authorizes
   meter.bridge('list_synthetic_files', {});
   const read = meter.bridge('read_synthetic_file', meteredRead);
   assert.deepEqual(read, { turn: 1, completion: 0, ...meteredRead, validation: 'pending_bridge' });
-  meter.request({ ...request, tools: [{ type: 'function' }] });
+  meter.request({ ...request, tools: [tool('list_calendar', {})] });
   meter.response(toolCompletion(tool('list_calendar', {})));
   meter.bridge('list_calendar', {});
   assert.throws(() => meter.bridge('read_synthetic_file', meteredRead), { code: 'server_tool_limit' });
@@ -285,11 +285,125 @@ test('deterministic inspection shares native attempt limits and never authorizes
   const zero = createArmMeter('C3', { comparisonProfile: { ...comparisonProfile, allowZeroCompletionTurn: true } });
   zero.beginTurn();
   zero.authorizeDeterministicAction(proposal);
-  zero.bridge('preview_plan', { record: courseRecord });
+  zero.bridge('preview_plan', { record: courseRecord }).completePreview();
   zero.bridge('propose_planning_context', { record: courseRecord });
   zero.endTurn();
   assert.equal(zero.lastTurnWasDeterministic(), true);
   assert.equal(zero.compare([counts(0, 0)]).failure, null);
+});
+
+const previewMethod = 'preview_plan';
+const proposeMethod = 'propose_planning_context';
+const candidate = { record: courseRecord };
+
+function previewHarness({ previewError } = {}) {
+  const methods = [];
+  const meter = createArmMeter('C3', { comparisonProfile });
+  const bridge = createArmBridge({ agent: { async call(method) {
+    methods.push(method);
+    if (method === proposeMethod) return { id: 'pending' };
+    if (previewError) throw previewError;
+    return { ok: true, plan: { near: [], future: [], outlook: [] } };
+  } } }, 'student', 'C3', { meter });
+  const begin = () => { meter.beginTurn(); bridge.beginTurn(); };
+  begin();
+  const receive = (response, ...tools) => {
+    meter.request({ ...request, tools });
+    meter.response(response);
+  };
+  const call = (method, args) => bridge.service.agent.call(method, { ...args, student: 'student' });
+  return { meter, bridge, methods, receive, call, begin };
+}
+
+test('native proposals use the exact advertised tool, transport arguments and same-turn record', async () => {
+  const preview = tool(previewMethod, candidate);
+  const propose = tool(proposeMethod, candidate);
+  const exact = previewHarness();
+  exact.receive(toolCompletion(preview), preview);
+  await exact.call(previewMethod, candidate);
+  exact.receive(toolCompletion(propose), propose);
+  assert.deepEqual(await exact.call(proposeMethod, candidate), { pendingReview: true });
+  assert.deepEqual(exact.methods, [previewMethod, proposeMethod]);
+  assert.equal(exact.bridge.submission.id, 'pending');
+  assert.equal(exact.meter.compare([counts(2, 2)]).failure, null);
+  await assert.rejects(exact.call(proposeMethod, candidate), { code: 'server_unexpected_bridge_call' });
+
+  const changed = previewHarness();
+  changed.receive(toolCompletion(propose), propose);
+  await assert.rejects(changed.call(proposeMethod, { record: { ...courseRecord, targetHours: 3 } }),
+    { code: 'server_unexpected_bridge_call' });
+  assert.equal(changed.meter.compare([counts(1, 1)]).violation, 'server_unexpected_bridge_call');
+  assert.deepEqual(changed.methods, []);
+
+  const unadvertised = previewHarness();
+  assert.throws(() => unadvertised.receive(toolCompletion(propose), preview), { code: 'server_tool_limit' });
+  await assert.rejects(unadvertised.call(proposeMethod, candidate), { code: 'server_unexpected_bridge_call' });
+  assert.deepEqual(unadvertised.methods, []);
+
+  const earlier = previewHarness();
+  earlier.receive(toolCompletion(preview), preview);
+  await earlier.call(previewMethod, candidate);
+  earlier.meter.endTurn();
+  earlier.begin();
+  earlier.receive(toolCompletion(propose), propose);
+  await assert.rejects(earlier.call(proposeMethod, candidate), /Preview this exact candidate record before proposing it/);
+  assert.equal(earlier.bridge.submission, null);
+  assert.deepEqual(earlier.methods, [previewMethod]);
+  assert.equal(earlier.meter.compare([counts(1, 1), counts(1, 1)]).failure, null);
+});
+
+test('adapter staging requires a successful preview with the current final action options', async () => {
+  const different = previewHarness();
+  const earlierCandidate = { ...candidate, preferredPeriod: 'morning' };
+  const earlier = tool(previewMethod, earlierCandidate);
+  different.receive(toolCompletion(earlier), earlier);
+  await different.call(previewMethod, earlierCandidate);
+  different.receive(completion({ ...proposal, options: { preferredPeriod: 'evening' } }));
+  await assert.rejects(different.call(proposeMethod, candidate), { code: 'server_unexpected_bridge_call' });
+  assert.equal(different.bridge.submission, null);
+  assert.deepEqual(different.methods, [previewMethod]);
+
+  const throwing = previewHarness({ previewError: new Error('Planner failed') });
+  throwing.receive(completion(proposal));
+  await assert.rejects(throwing.call(previewMethod, candidate), /Planner failed/);
+  await assert.rejects(throwing.call(proposeMethod, candidate), { code: 'server_unexpected_bridge_call' });
+  assert.equal(throwing.bridge.submission, null);
+  assert.deepEqual(throwing.methods, [previewMethod]);
+});
+
+test('native preview rejects mutually exclusive scheduling options before reaching the planner', async () => {
+  const { meter, methods, receive, call } = previewHarness();
+  const conflicting = { ...candidate, allocation: 'course-coverage', focusCourse: courseRecord.courses[0].name };
+  const preview = tool(previewMethod, conflicting);
+  receive(toolCompletion(preview), preview);
+  await assert.rejects(call(previewMethod, conflicting), /Choose course coverage or a single-course focus for this proposal/);
+  assert.deepEqual(methods, []);
+  assert.equal(meter.compare([counts(1, 1)]).failure, null);
+});
+
+test('a rejected native edit never stages and can recover through the final JSON action', async () => {
+  const { meter, bridge, methods, receive, call } = previewHarness();
+  const edited = structuredClone(candidate);
+  edited.record.assumption = 'Private scratch notes';
+  edited.record.courses[0].citation.quote = 'Private replacement evidence';
+  const preview = tool(previewMethod, candidate);
+  receive(toolCompletion(preview), preview);
+  await call(previewMethod, candidate);
+  const incorrect = tool(proposeMethod, edited);
+  receive(toolCompletion(incorrect), incorrect);
+  await assert.rejects(call(proposeMethod, edited), /Preview this exact candidate record before proposing it/);
+  assert.deepEqual(methods, [previewMethod]);
+  assert.equal(bridge.submission, null);
+  assert.deepEqual(bridge.bridgeRejections, [{ method: proposeMethod, code: 'candidate_not_previewed',
+    differingFields: ['assumption', 'courses[].citation.quote'] }]);
+
+  receive(completion({ ...proposal, record: edited.record }));
+  await call(previewMethod, edited);
+  assert.deepEqual(await call(proposeMethod, edited), { pendingReview: true });
+  assert.deepEqual(methods, [previewMethod, previewMethod, proposeMethod]);
+  const observed = meter.compare([counts(3, 2)]);
+  assert.equal(observed.turns[0].directedBridgeCalls, 2);
+  assert.equal(observed.failure, null);
 });
 
 test('HTTP handshake transmits the architecture and rejects either kind of manifest mismatch', async t => {
@@ -694,6 +808,85 @@ test('C1 counts malformed lookup JSON and consumes its only lookup in parity wit
       ? ['invalid_arguments', 'budget_rejected'] : ['invalid_arguments']);
     assert.equal(observed.failure, repeating ? 'server_tool_limit' : null);
     if (!repeating) assert.deepEqual(snapshot.action, answer);
+  }
+});
+
+test('C3 rejects altered or reused JSON lookup authorization even with deterministic reads enabled', () => {
+  const lookup = completion({ action: 'needs_lookup', ...lookupQuery });
+  for (const reuse of [false, true]) {
+    const meter = createArmMeter('C3', { comparisonProfile });
+    meter.beginTurn();
+    meter.request(request);
+    meter.response(lookup);
+    if (reuse) assert.equal(meter.bridge('read_synthetic_file', lookupQuery).completion, 1);
+    const args = reuse ? lookupQuery : { ...lookupQuery, pageStart: 4 };
+    assert.throws(() => meter.bridge('read_synthetic_file', args), { code: 'server_unexpected_bridge_call' });
+    const observed = meter.compare([counts(1, 1)]);
+    assert.equal(observed.modelLookupRequests, 1);
+    assert.equal(observed.turns[0].toolAttempts, 1);
+    assert.equal(observed.turns[0].directedBridgeCalls, Number(reuse));
+  }
+});
+
+test('C3 A2 counts malformed JSON alongside two valid reads without charging the bridge twice', async () => {
+  const meter = createArmMeter('C3', { comparisonProfile });
+  const reads = [];
+  const responses = [rawCompletion('{"action": "needs_lookup",'),
+    completion({ action: 'needs_lookup', ...lookupQuery, pageStart: 4 }),
+    completion({ action: 'needs_lookup', ...lookupQuery }), completion(answer)];
+  const session = createStateMachineEvalSession({ ...stateMachineOptions, mode: 'tool-loop', preload: '{}',
+    async completeChat(request) {
+      if (responses.length === 3) assert.deepEqual(JSON.parse(request.messages.at(-1).content), { validationError: { code: 'invalid_json' } });
+      const response = responses.shift();
+      meter.request(request);
+      meter.response(response);
+      return response;
+    },
+    async bridgeCall(method, args) {
+      reads.push(args);
+      meter.bridge(method, args).validation = 'disclosed';
+      return { isError: false, result: {} };
+    },
+  });
+  meter.beginTurn();
+  const snapshot = await session.prompt('Check the chapter for me.');
+  meter.endTurn();
+  assert.equal(snapshot.failure, null);
+  assert.deepEqual(snapshot.action, answer);
+  assert.equal(snapshot.turns[0].toolAttempts, 3);
+  assert.deepEqual(reads, [{ ...lookupQuery, pageStart: 4 }, lookupQuery]);
+  const observed = meter.compare(snapshot.turns);
+  assert.equal(observed.failure, null);
+  assert.equal(observed.modelLookupRequests, 3);
+  assert.equal(observed.turns[0].directedBridgeCalls, 2);
+  assert.deepEqual(observed.lookups.map(({ validation }) => validation), ['invalid_arguments', 'disclosed', 'disclosed']);
+});
+
+test('A2 repair receives an allowlisted bridge detail without private text or stack traces', async () => {
+  const conflict = 'Choose course coverage or a single-course focus for this proposal';
+  for (const [error, detail] of [
+    [`${conflict}\nprivate token\n    at privateStack`, conflict],
+    ['private token\n    at privateStack', 'validation_error'],
+  ]) {
+    const calls = [];
+    const session = createStateMachineEvalSession({ ...stateMachineOptions, mode: 'tool-loop', preload: '{}',
+      async completeChat(request) {
+        if (!calls.length) return completion(proposal);
+        assert.deepEqual(JSON.parse(request.messages.at(-1).content), {
+          validationError: { code: 'preview_plan_rejected', detail },
+        });
+        return completion(answer);
+      },
+      async bridgeCall(method) {
+        calls.push(method);
+        return { isError: true, error };
+      },
+    });
+    const snapshot = await session.prompt('Can you make a plan for me?');
+    assert.deepEqual(snapshot.action, answer);
+    assert.equal(snapshot.failure, null);
+    assert.equal(snapshot.turns[0].completions, 2);
+    assert.deepEqual(calls, [previewMethod]);
   }
 });
 

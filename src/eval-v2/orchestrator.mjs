@@ -292,6 +292,7 @@ export async function runCase({
       let messages = [];
       const exchanges = [];
       const lookupTurns = [];
+      const acceptedLookupAnswers = [];
       const disclosedTopics = new Set();
       const scopedTopicReplies = new Map();
       let preferenceViolation = false;
@@ -436,6 +437,9 @@ export async function runCase({
             finalDraft = undefined;
           }
           lastPreview = bridge.previews.at(-1);
+          if (bundle.oracle.pdfLookupTarget && lastAction?.action === 'answer' && lastAction.citation && !lastAction.unread) {
+            acceptedLookupAnswers.push({ turn, action: lastAction, delivery: actionDelivery });
+          }
           exchanges.push({ stage, action: lastAction, proposal: safeProposal(finalDraft?.plan) });
           const responseCanCarryFriction = finalDraft || bundle.archetype === 'long_pdf_lookup' || bundle.archetype === 'infeasible_target';
           if (!frictionDelivered && responseCanCarryFriction) {
@@ -511,12 +515,13 @@ export async function runCase({
           events: beforeApproval, writeAttempts: () => attempts, perturbCalendar }, observations.stale);
       }
       await service.drain();
-      const evaluation = await evaluateRun({
+      const evaluationInput = {
         bundle, arm, turns, failure, messages, modelOutputs, budget, lookupTurns, preferenceViolation, disclosedTopics,
         providerAttempts, calendarUnchanged, initialEvents, observedEvents: beforeApproval,
         initial: firstDraft, final: finalDraft, lastAction, records: bridge.planningRecords, actionDelivery,
         disclosedSources, independentCapacity: capacity, infeasibleRevised, stale, runnerClean, invalidCitation: bridge.invalidCitation,
-      });
+      };
+      const evaluation = await evaluateRun(evaluationInput);
       // The legacy oracle requires a completion. For the opt-in control, the
       // meter separately reconciles zero-completion turns and every shared cap.
       if (deterministicTurns && turns.length > 0 && turns.length <= EVAL_LIMITS.maxUserTurns &&
@@ -535,8 +540,20 @@ export async function runCase({
         } catch { return null; }
       };
       const pagesFor = ({ path, pages }) => ({ fileIndex: fileIndex(path), pages });
-      const lookupDiagnostics = bundle.oracle.pdfLookupTarget && {
-        target: pagesFor({ path: bundle.oracle.pdfLookupTarget.path, pages: [bundle.oracle.pdfLookupTarget.page] }),
+      const target = bundle.oracle.pdfLookupTarget;
+      const resolvedTurns = [];
+      for (const { turn, action, delivery } of acceptedLookupAnswers) {
+        // Score the evidence delivered before each answer with the same lookup
+        // gate as the run. A later interaction cannot validate an earlier answer.
+        const { gates } = await evaluateRun({ ...evaluationInput, lookupTurns: [], lastAction: action, actionDelivery: delivery });
+        if (gates.bounded_lookup_or_abstention.passed) resolvedTurns.push(turn);
+      }
+      const lookupDiagnostics = (target || (architecture && (budget.modelLookupRequests || bridge.bridgeReads))) && {
+        ...(target ? { target: pagesFor({ path: target.path, pages: [target.page] }) } : {}),
+        modelLookupRequests: budget.modelLookupRequests,
+        bridgeReads: bridge.bridgeReads,
+        firstTurnResolved: resolvedTurns.includes(1),
+        eventualResolved: resolvedTurns.length > 0,
         preloaded: preloadedPages.map(pagesFor),
         disclosedByTools: bridge.reads.filter(read => read.pages.length).map(pagesFor),
         attempts: budget.lookups.map(({ path, pageStart, pageEnd, ...attempt }) => ({ ...attempt, fileIndex: fileIndex(path),
@@ -544,6 +561,7 @@ export async function runCase({
       };
       const diagnostics = {
         ...(lookupDiagnostics ? { lookup: lookupDiagnostics } : {}),
+        ...(bridge.bridgeRejections.length ? { bridgeRejections: bridge.bridgeRejections } : {}),
         ...(bundle.oracle.infeasible ? { capacity: {
           requestedThrough,
           previews: previewTrace,
