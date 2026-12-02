@@ -15,8 +15,8 @@ from corpus import EXPECTED
 from documents import EvaluationError, read_document
 from fixtures.make_pdfs import generate_pdfs
 from providers import (
-    ARMS, CLOUDFLARE_CREDENTIALS, FIELD_TYPES, LUNA_CREDENTIALS, USAGE_FIELDS, estimated_charge, parse, post,
-    truncation, usage_and_charge,
+    ALL_ARMS, ARMS, CLOUDFLARE_CREDENTIALS, LUNA_CREDENTIALS, USAGE_FIELDS, V1_SCHEMA, V2_ARMS,
+    estimated_charge, parse, post, truncation, usage_and_charge,
 )
 from scoring import score, summarize
 from spend import LEDGER_NAME, Ledger, guard_git, money, write_json
@@ -35,7 +35,8 @@ def budget_arg(value):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--generate-fixtures", action="store_true", help="write the selected synthetic PDFs")
-    parser.add_argument("--arm", action="append", choices=["all", *ARMS], help="repeat to select multiple arms")
+    parser.add_argument("--arm", action="append", choices=["all", "v2", *ALL_ARMS],
+                        help="repeat to select multiple arms")
     parser.add_argument("--cases", nargs="+", help="space- or comma-separated fixture IDs")
     parser.add_argument("--pdf", type=Path, help="run one unlabeled PDF instead of fixtures")
     parser.add_argument("--out-dir", type=Path, default=REPO / ".runtime/clairic-workers-ai")
@@ -53,7 +54,9 @@ def arguments(argv):
             parser.error(f"unknown fixture {case!r}; choose from {', '.join(EXPECTED)}")
     args.generate_only = args.generate_fixtures and not (args.arm or args.dry_run)
     requested = args.arm or [BASELINE]
-    args.arms = list(ARMS) if "all" in requested else list(dict.fromkeys(requested))
+    args.arms = list(ARMS) if "all" in requested else list(dict.fromkeys(
+        name for selection in requested for name in (V2_ARMS if selection == "v2" else (selection,))
+    ))
     return args
 
 
@@ -77,7 +80,7 @@ def read_env_file(path, required_keys):
 def credentials(arms, env_file):
     keys = set()
     for name in arms:
-        if ARMS[name].cloudflare:
+        if ALL_ARMS[name].cloudflare:
             keys.update(CLOUDFLARE_CREDENTIALS)
         elif name != BASELINE:
             keys.update(LUNA_CREDENTIALS)
@@ -97,7 +100,7 @@ def credentials(arms, env_file):
 
 
 def load_inputs(args, out_dir):
-    native = any(ARMS[name].media == "pdf" for name in args.arms)
+    native = any(ALL_ARMS[name].media == "pdf" for name in args.arms)
     if args.pdf:
         return [read_document("custom", args.pdf, native)]
     fixture_dir = guard_git(out_dir / "fixtures")
@@ -112,9 +115,9 @@ def load_inputs(args, out_dir):
 
 
 def request_record(name, document, estimate, ledger, budget, env):
-    arm = ARMS[name]
+    arm = ALL_ARMS[name]
     record = {
-        "case": document.case, "requested_model": arm.model, "served_model": None,
+        "case": document.case, "requested_model": arm.model, "served_model": None, "served_provider": None,
         "status": "skipped_budget", "latency_ms": None, "truncated": None,
         "usage": dict.fromkeys(USAGE_FIELDS), "cost_usd": None, "cost_source": None,
         "raw_response": None, "raw_values": None, "score": None,
@@ -131,12 +134,14 @@ def request_record(name, document, estimate, ledger, budget, env):
         response = {"model": BASELINE} if name == BASELINE else post(arm, document, env)
         usage, charge, price_source = usage_and_charge(arm, response)
         model = response.get("model")
+        provider = response.get("provider")
         record.update(raw_response=response, usage=usage, cost_source=price_source,
                       served_model=model if isinstance(model, str) else None,
+                      served_provider=provider if isinstance(provider, str) else None,
                       cost_usd=str(charge) if charge is not None else None,
                       truncated=truncation(arm, response))
         answers, state_text = parse(arm, response, document)
-        record.update(raw_values={field: answers[field]["value"] for field in FIELD_TYPES},
+        record.update(raw_values={field: answers[field]["value"] for field in arm.field_types},
                       score=score(document, arm, answers, state_text), status="ok")
     except EvaluationError as error:
         record.update(status="error", error=str(error))
@@ -157,7 +162,7 @@ def run(args, out_dir):
         return 0
     ledger = Ledger(out_dir)
     estimates = {
-        name: {doc.case: estimated_charge(ARMS[name], doc) for doc in documents} for name in args.arms
+        name: {doc.case: estimated_charge(ALL_ARMS[name], doc) for doc in documents} for name in args.arms
     }
     totals = {name: sum(charges.values(), Decimal("0")) for name, charges in estimates.items()}
     estimate = sum(totals.values(), Decimal("0"))
@@ -170,7 +175,8 @@ def run(args, out_dir):
                    for doc in documents if doc.case in EXPECTED},
         "arms": {
             name: {
-                "requested_model": ARMS[name].model, "media": ARMS[name].media,
+                "requested_model": ALL_ARMS[name].model, "media": ALL_ARMS[name].media,
+                "schema_kind": ALL_ARMS[name].schema_kind,
                 "estimated_usd": str(totals[name]),
                 "estimated_case_usd": {case: str(charge) for case, charge in estimates[name].items()},
             } for name in args.arms
@@ -196,15 +202,25 @@ def run(args, out_dir):
         records = [request_record(name, doc, estimates[name][doc.case], ledger, args.budget_usd, env)
                    for doc in documents]
         cost = sum((money(r["cost_usd"]) for r in records if r["cost_usd"] is not None), Decimal("0"))
-        summary = summarize(records, cost)
+        schema_kind = ALL_ARMS[name].schema_kind
+        summary = summarize(records, cost, schema_kind)
         report["arms"][name].update(results=records, summary=summary)
         failed |= bool(summary["errors"] or summary["skipped_budget"])
-        deadline = summary["deadline_grounded"]
-        strict = summary["strict_all_fields_grounded"]
+        if schema_kind == V1_SCHEMA:
+            deadline = summary["deadline_grounded"]
+            strict = summary["strict_all_fields_grounded"]
+            metrics = (f"{deadline['count']}/{deadline['observed']} deadlines grounded, "
+                       f"{strict['count']}/{strict['observed']} strict all-fields grounded")
+        else:
+            deadline = summary["deadline_exact"]
+            all_fields = summary["all_fields_exact"]
+            fpr = summary["negative_deadline_false_positive_rate"]
+            rate = f"{fpr:.1%}" if fpr is not None else "n/a"
+            metrics = (f"{deadline['count']}/{deadline['observed']} deadlines exact, "
+                       f"{all_fields['count']}/{all_fields['observed']} all-fields exact, neg deadline FPR {rate}")
         cost_note = f" ({summary['unknown_cost_attempts']} unknown)" if summary["unknown_cost_attempts"] else ""
         print(f"{name}: {summary['scored']}/{summary['scheduled']} scored, "
-              f"{deadline['count']}/{deadline['observed']} deadlines grounded, "
-              f"{strict['count']}/{strict['observed']} strict all-fields grounded, "
+              f"{metrics}, "
               f"{summary['errors']} errors, {summary['skipped_budget']} budget skips, cost ${cost}{cost_note}")
     report["ledger_end_usd"] = str(ledger.total)
     write_json(report_path, report)

@@ -10,7 +10,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,7 +19,7 @@ import run
 from corpus import EXPECTED
 from documents import EvaluationError, PDF_MAX_BYTES, read_document
 from fixtures.make_pdfs import Page, generate_pdfs, pdf
-from scoring import score, source_slice
+from scoring import score, source_slice, summarize
 from spend import Ledger
 
 PT_CASE = "pt-ementa-tabela-2p"
@@ -544,6 +544,420 @@ class RunnerTests(OfflineTest):
             with self.assertRaisesRegex(EvaluationError, "Invalid credential assignment") as error:
                 run.credentials(["clairic_flash_text"], explicit)
             self.assertNotIn("secret", str(error.exception))
+
+
+class V2ProviderTests(OfflineTest):
+    def test_v2_registry_has_thirteen_text_arms_with_exact_models_schemas_and_rates(self):
+        expected = {
+            "clairic_flash_text_v2": ("cloudflare", "clairic-flash", "typed_date_time", "0.10", "0"),
+            "clairic_27b_text_v2": ("cloudflare", "clairic", "typed_date_time", "0.24", "0"),
+            "clairic_flash_text_dt": ("cloudflare", "clairic-flash", "typed_datetime", "0.10", "0"),
+            "clairic_27b_text_dt": ("cloudflare", "clairic", "typed_datetime", "0.24", "0"),
+            "liquid_d12_text": ("openrouter_extractions", "liquid/d1.2", "liquid_date_text_time", "0.02", "0"),
+            "liquid_d12_ultra_text": (
+                "openrouter_extractions", "liquid/d1.2-ultra", "liquid_date_text_time", "0.042", "0",
+            ),
+            "schematron_small_text": (
+                "openrouter_extractions", "inference-net/schematron-v2-small", "typed_date_time", "0.05", "0.23",
+            ),
+            "schematron_turbo_text": (
+                "openrouter_extractions", "inference-net/schematron-v2-turbo", "typed_date_time", "0.03", "0.15",
+            ),
+            "schematron_small_text_dt": (
+                "openrouter_extractions", "inference-net/schematron-v2-small", "typed_datetime", "0.05", "0.23",
+            ),
+            "schematron_turbo_text_dt": (
+                "openrouter_extractions", "inference-net/schematron-v2-turbo", "typed_datetime", "0.03", "0.15",
+            ),
+            "pplx_decider_text": (
+                "openrouter_extractions", "perplexity/pplx-decider-v1.3:free", "text_span", "0", "0",
+            ),
+            "pplx_decider_flash_text": (
+                "openrouter_extractions", "perplexity/pplx-decider-flash-v1.3:free", "text_span", "0", "0",
+            ),
+            "scaledown_extract_text": ("openrouter_extractions", "scaledown/extract", "text_span", "0.04", "0"),
+        }
+        self.assertEqual(list(providers.V2_ARMS), list(expected))
+        self.assertEqual(providers.ALL_ARMS, {**providers.ARMS, **providers.V2_ARMS})
+        self.assertEqual({arm.schema_kind for arm in providers.ARMS.values()}, {"v1_five_field"})
+        for name, arm in providers.V2_ARMS.items():
+            with self.subTest(arm=name):
+                backend, model, schema, input_rate, output_rate = expected[name]
+                self.assertEqual((arm.backend, arm.model, arm.schema_kind, arm.media),
+                                 (backend, model, schema, "text"))
+                self.assertEqual((arm.input_per_million, arm.output_per_million),
+                                 (Decimal(input_rate), Decimal(output_rate)))
+
+    def test_v2_wire_payloads_and_estimates_for_all_arms(self):
+        document = self.document(native=False)
+        env = {**CF_ENV, "OPENROUTER_API_KEY": "offline-openrouter-token"}
+        schemas = {
+            "typed_date_time": {"due_date": "date", "due_time": "time"},
+            "typed_datetime": {"due_datetime": "datetime"},
+            "liquid_date_text_time": {"due_date": "date", "due_time": "text"},
+            "text_span": {"deadline_text": "text"},
+        }
+        for name, arm in providers.V2_ARMS.items():
+            with self.subTest(arm=name):
+                fields = {"course_name": "text", "assessment_name": "text", **schemas[arm.schema_kind]}
+                answers = {field: {"value": None, "p_null": 0.7} for field in fields}
+                result = {"answers": answers, "state_text": "returned state"}
+                response = Mock(status_code=200)
+                response.json.return_value = {"success": True, "result": result} if arm.cloudflare else result
+                with patch("providers.requests.post", return_value=response) as send:
+                    self.assertIs(providers.post(arm, document, env), result)
+                self.assertEqual(providers.parse(arm, result, document), (answers, "returned state"))
+                kwargs = send.call_args.kwargs
+                payload = kwargs["json"]
+                expected_keys = {"model", "state", "fields"}
+                if arm.cloudflare:
+                    self.assertEqual(send.call_args.args, (
+                        f"https://api.cloudflare.com/client/v4/accounts/test-account/ai/run/@cf/cloudflare/{arm.model}",
+                    ))
+                    self.assertEqual(kwargs["headers"], {"Authorization": "Bearer offline-token"})
+                    self.assertEqual(payload["options"], {"return_state_text": True})
+                    expected_keys.add("options")
+                else:
+                    self.assertEqual(send.call_args.args, ("https://openrouter.ai/api/alpha/extractions",))
+                    self.assertEqual(kwargs["headers"], {"Authorization": "Bearer offline-openrouter-token"})
+                self.assertEqual(set(payload), expected_keys)
+                self.assertEqual(payload["model"], arm.model)
+                self.assertEqual(payload["state"], document.text)
+                self.assertEqual(set(payload["fields"]), set(fields))
+                for field, spec in payload["fields"].items():
+                    keys = {"type", "instructions"}
+                    if arm.cloudflare:
+                        keys.add("nullable")
+                        self.assertIs(spec["nullable"], True)
+                        if fields[field] != "text":
+                            keys.add("source_only")
+                            self.assertIs(spec["source_only"], False)
+                    self.assertEqual(set(spec), keys)
+                    self.assertEqual(spec["type"], fields[field])
+                    self.assertIn("null", spec["instructions"])
+                    self.assertIn("avaliação", spec["instructions"])
+                    self.assertLess(len(spec["instructions"].encode("utf-8")), 256)
+                    self.assertNotRegex(spec["instructions"], r"(?i)print|expl[ií]cit|verbatim|shown|YYYY-MM-DD|AAAA-MM-DD|HH:MM")
+
+                if arm.cloudflare:
+                    field_bytes = len(json.dumps(payload["fields"], ensure_ascii=False).encode("utf-8"))
+                    input_tokens = 2 * (field_bytes + len(document.text.encode("utf-8")) + 512)
+                else:
+                    input_tokens = 2 * len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                self.assertEqual(providers.estimated_charge(arm, document),
+                                 arm.cost(input_tokens, 256 if arm.output_per_million else 0))
+
+    def test_openrouter_rejects_incomplete_answer_shapes_for_each_schema(self):
+        for name in ("liquid_d12_text", "schematron_small_text", "schematron_turbo_text_dt", "pplx_decider_text"):
+            arm = providers.V2_ARMS[name]
+            missing = next(reversed(arm.field_types))
+            answers = {field: {"value": None} for field in arm.field_types if field != missing}
+            with self.subTest(arm=name):
+                for value in (None, "string", {"guess": "string"}):
+                    if value is not None:
+                        answers[missing] = value
+                    with self.assertRaisesRegex(EvaluationError, "missing a requested field or raw value"):
+                        providers.parse(arm, {"answers": answers}, None)
+                with self.assertRaisesRegex(EvaluationError, "no answers object"):
+                    providers.parse(arm, {"answers": []}, None)
+
+    def test_429_retries_twice_using_default_delays(self):
+        document = self.document()
+        response = Mock(status_code=429, headers={})
+        response.json.return_value = {"error": "Rate limited"}
+        arm = providers.V2_ARMS["pplx_decider_text"]
+        with patch("providers.requests.post", return_value=response) as send, patch("providers.time.sleep") as sleep:
+            with self.assertRaisesRegex(EvaluationError, "HTTP 429"):
+                providers.post(arm, document, {"OPENROUTER_API_KEY": "offline-token"})
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(2), call(5)])
+
+    def test_429_caps_retry_after_and_reuses_request(self):
+        document = self.document()
+        responses = [
+            Mock(status_code=429, headers={"Retry-After": "40"}),
+            Mock(status_code=429, headers={"Retry-After": "0.5"}),
+            Mock(status_code=200),
+        ]
+        responses[-1].json.return_value = {"answers": {}}
+        arm = providers.V2_ARMS["schematron_small_text"]
+        with patch("providers.requests.post", side_effect=responses) as send, patch("providers.time.sleep") as sleep:
+            result = providers.post(arm, document, {"OPENROUTER_API_KEY": "offline-token"})
+        self.assertEqual(result, {"answers": {}})
+        self.assertEqual(send.call_args_list, [send.call_args] * 3)
+        self.assertEqual(sleep.call_args_list, [call(10), call(0.5)])
+
+    def test_non_429_http_errors_do_not_retry(self):
+        arm = providers.V2_ARMS["liquid_d12_text"]
+        document = self.document()
+        for status in (400, 401, 403, 422, 500, 503):
+            with self.subTest(status=status):
+                response = Mock(status_code=status, headers={"Retry-After": "5"})
+                response.json.return_value = {"error": "Request failed"}
+                with patch("providers.requests.post", return_value=response) as send, patch("providers.time.sleep") as sleep:
+                    with self.assertRaisesRegex(EvaluationError, f"HTTP {status}"):
+                        providers.post(arm, document, {"OPENROUTER_API_KEY": "offline-token"})
+                send.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_openrouter_extractions_prefers_reported_cost_then_token_pricing_or_free_tier(self):
+        free = providers.V2_ARMS["pplx_decider_text"]
+        schematron = providers.V2_ARMS["schematron_small_text"]
+        liquid = providers.V2_ARMS["liquid_d12_text"]
+        usage = {"input_tokens": 1000, "output_tokens": 200, "state_tokens": 600,
+                 "image_tokens": 0, "schema_tokens": 300, "passes": 2}
+        self.assertEqual(providers.usage_and_charge(free, {"usage": {**usage, "cost": 0}}),
+                         (usage, Decimal("0"), "provider_usage"))
+        self.assertEqual(providers.usage_and_charge(free, {})[1:], (Decimal("0"), "free_tier"))
+        self.assertEqual(providers.usage_and_charge(schematron, {"usage": {**usage, "cost": "0.01"}}),
+                         (usage, Decimal("0.01"), "provider_usage"))
+        self.assertEqual(providers.usage_and_charge(schematron, {"usage": usage}),
+                         (usage, Decimal("0.000096"), "token_pricing"))
+        partial = {"usage": {"input_tokens": 1000}}
+        self.assertEqual(providers.usage_and_charge(schematron, partial)[1:], (None, "unavailable"))
+        self.assertEqual(providers.usage_and_charge(liquid, partial)[1:], (Decimal("0.00002"), "token_pricing"))
+
+
+class V2ScoringTests(OfflineTest):
+    def named_answers(self, case, **deadline):
+        expected = EXPECTED[case]
+        return {
+            "course_name": {"value": expected.course_name},
+            "assessment_name": {"value": expected.assessment_name},
+            **{field: {"value": value} for field, value in deadline.items()},
+        }
+
+    def test_typed_date_time_scores_raw_values_and_prefers_returned_span_source(self):
+        document = self.document()
+        expected = EXPECTED[PT_CASE]
+        arm = providers.V2_ARMS["clairic_flash_text_v2"]
+        answers = self.named_answers(PT_CASE, due_date=expected.due_date, due_time=f"{expected.due_time}:00")
+        name_start = document.text.index(expected.course_name)
+        answers["course_name"]["span"] = [name_start, name_start + len(expected.course_name)]
+        answers["due_time"]["span"] = [0, len(expected.due_time)]
+        result = score(document, arm, answers, "   ")
+        self.assertEqual(result["raw_typed_exact"], {"due_date": True, "due_time": True})
+        self.assertTrue(result["deadline_exact"])
+        self.assertTrue(result["all_fields_exact"])
+        self.assertEqual(result["native_spans"]["course_name"],
+                         {"span_text": expected.course_name, "span_exact": True})
+
+        answers["due_time"].update(value=None, guess=expected.due_time)
+        result = score(document, arm, answers, expected.due_time)
+        self.assertEqual(result["native_spans"]["due_time"], {"span_text": expected.due_time, "span_exact": False})
+        self.assertFalse(result["deadline_exact"])
+        self.assertFalse(result["all_fields_exact"])
+
+    def test_datetime_distinguishes_strict_offsetless_values_utc_z_and_prefix(self):
+        document = self.document()
+        expected = EXPECTED[PT_CASE]
+        minute = f"{expected.due_date}T{expected.due_time}"
+        arm = providers.V2_ARMS["clairic_flash_text_dt"]
+        for value, strict, z, prefix in (
+            (minute, True, False, True), (f"{minute}:00", True, False, True),
+            (f"{minute}Z", False, True, True), (f"{minute}:00Z", False, True, True),
+            (f"{minute}:00-03:00", False, False, True), (f"{minute}:01", False, False, True),
+            (expected.due_date, False, False, True), (None, False, False, False),
+        ):
+            with self.subTest(value=value):
+                answers = self.named_answers(PT_CASE, due_datetime=value)
+                answers["due_datetime"]["span"] = [0, len(minute)]
+                result = score(document, arm, answers, minute)
+                self.assertEqual(result["raw_typed_exact"], {
+                    "due_datetime_strict": strict, "due_datetime_with_utc_z": z, "due_date_prefix_match": prefix,
+                })
+                self.assertEqual(result["deadline_exact"], strict)
+                self.assertEqual(result["all_fields_exact"], strict)
+                self.assertEqual(result["native_spans"]["due_datetime"],
+                                 {"span_text": minute, "span_exact": value == minute})
+                self.assertIsNone(result["date_only_fabricated_time"])
+
+    def test_datetime_requires_date_alone_for_no_time_positive(self):
+        document = self.document(NO_TIME)
+        date = EXPECTED[NO_TIME].due_date
+        arm = providers.V2_ARMS["schematron_turbo_text_dt"]
+        for value, strict, fabricated in ((date, True, False), (f"{date}T00:00:00Z", False, True),
+                                          (f"{date}T12:00", False, True), (None, False, False)):
+            with self.subTest(value=value):
+                result = score(document, arm, self.named_answers(NO_TIME, due_datetime=value), None)
+                self.assertEqual(result["deadline_exact"], strict)
+                self.assertEqual(result["date_only_fabricated_time"], fabricated)
+                self.assertFalse(result["raw_typed_exact"]["due_datetime_with_utc_z"])
+                self.assertEqual(result["abstention"], {})
+
+    def test_liquid_scores_source_time_and_grounding_on_expected_page(self):
+        document = self.document()
+        expected = EXPECTED[PT_CASE]
+        arm = providers.V2_ARMS["liquid_d12_text"]
+        answers = self.named_answers(PT_CASE, due_date=expected.due_date, due_time=" 18h30 ")
+        start = document.text.index("18h30")
+        answers["due_time"]["span"] = [start, start + len("18h30")]
+        result = score(document, arm, answers, "Different returned state")
+        self.assertEqual(result["raw_typed_exact"],
+                         {"due_date": True, "due_time_exact_24h": False, "due_time_in_printed_deadline": True})
+        self.assertTrue(result["all_fields_exact"])
+        self.assertEqual(result["native_spans"]["due_time"], {"span_text": "18h30", "span_on_expected_page": True})
+
+        first, second, footer = document.text.split("\f")
+        reordered = replace(document, text="\f".join((second, first, footer)))
+        moved = reordered.text.index("18h30")
+        answers["due_time"].update(value=expected.due_time, span=[moved, moved + len("18h30")])
+        result = score(reordered, arm, answers, None)
+        self.assertEqual(result["raw_typed_exact"],
+                         {"due_date": True, "due_time_exact_24h": True, "due_time_in_printed_deadline": False})
+        self.assertFalse(result["deadline_exact"])
+        self.assertEqual(result["native_spans"]["due_time"], {"span_text": "18h30", "span_on_expected_page": False})
+
+    def test_due_time_schemas_observe_abstention_on_no_time_positive(self):
+        document = self.document(NO_TIME)
+        for name in ("clairic_27b_text_v2", "liquid_d12_ultra_text"):
+            arm = providers.V2_ARMS[name]
+            for time in (None, "", "   ", "00:00"):
+                with self.subTest(arm=name, time=time):
+                    answers = self.named_answers(NO_TIME, due_date=EXPECTED[NO_TIME].due_date, due_time=time)
+                    result = score(document, arm, answers, None)
+                    self.assertEqual(result["deadline_exact"], time is None)
+                    self.assertEqual(result["abstention"]["due_time"]["raw_value_null"], time is None)
+
+    def test_text_span_scores_operating_deadline_on_expected_page_and_span_independently(self):
+        document = self.document()
+        expected = EXPECTED[PT_CASE]
+        arm = providers.V2_ARMS["scaledown_extract_text"]
+        quote = expected.printed_deadline
+        first_page = "O colegiado arquivou o cronograma anterior."
+        second_page = f"\nA entrega fica para {quote}. O portal fechará depois do envio."
+        rephrased = replace(document, text=f"{first_page}\f{second_page}")
+        answers = self.named_answers(PT_CASE, deadline_text=quote)
+        start = rephrased.text.index(quote)
+        answers["deadline_text"]["span"] = [start, start + len(quote)]
+        result = score(rephrased, arm, answers, None)
+        self.assertIsNone(result["raw_typed_exact"])
+        self.assertEqual(result["verbatim_grounding"], {
+            "quote_verbatim": True, "quote_normalized": True, "operative_quote": True, "deadline_span_exact": True,
+        })
+        self.assertTrue(result["all_fields_exact"])
+        self.assertEqual(result["native_spans"]["deadline_text"], {"span_text": quote, "span_exact": True})
+
+        wrong_page = replace(document, text=f"{second_page}\f{first_page}")
+        result = score(wrong_page, arm, answers, rephrased.text)
+        self.assertTrue(result["verbatim_grounding"]["deadline_span_exact"])
+        self.assertTrue(result["verbatim_grounding"]["quote_normalized"])
+        self.assertFalse(result["deadline_exact"])
+
+        answers["deadline_text"]["value"] = quote.replace(" ", "  ")
+        result = score(rephrased, arm, answers, None)
+        self.assertTrue(result["deadline_exact"])
+        self.assertFalse(result["verbatim_grounding"]["quote_verbatim"])
+        self.assertFalse(result["verbatim_grounding"]["deadline_span_exact"])
+
+    def test_null_answers_cannot_get_credit_from_guesses_or_native_spans(self):
+        document = self.document(EN_PROSE)
+        quote = EXPECTED[EN_PROSE].printed_deadline
+        for name in ("clairic_flash_text_v2", "clairic_flash_text_dt", "liquid_d12_text", "pplx_decider_text"):
+            arm = providers.V2_ARMS[name]
+            answers = {field: {"value": None, "guess": quote, "span": [0, len(quote)]}
+                       for field in arm.field_types}
+            with self.subTest(arm=name):
+                result = score(document, arm, answers, quote)
+                self.assertFalse(result["deadline_exact"])
+                self.assertFalse(result["all_fields_exact"])
+
+    def test_negative_deadline_fpr_excludes_name_only_false_positives(self):
+        document = self.document(NEGATIVE)
+        for name, deadline_field in (("clairic_27b_text_v2", "due_time"), ("clairic_27b_text_dt", "due_datetime"),
+                                     ("liquid_d12_text", "due_date"), ("pplx_decider_text", "deadline_text")):
+            arm = providers.V2_ARMS[name]
+            with self.subTest(arm=name):
+                records = []
+                for field in ("course_name", deadline_field, None):
+                    answers = {key: {"value": "" if key == field else None} for key in arm.field_types}
+                    result = score(document, arm, answers, None)
+                    self.assertEqual(set(result["abstention"]), set(arm.field_types))
+                    records.append({"score": result, "latency_ms": None, "usage": dict.fromkeys(providers.USAGE_FIELDS),
+                                    "cost_usd": "0", "status": "ok", "truncated": None, "served_model": None})
+                summary = summarize(records, Decimal("0"), arm.schema_kind)
+                self.assertEqual(summary["negative_deadline_false_positive_rate"], 1 / 3)
+                self.assertEqual(summary["abstention"]["negative_case_false_positive_rate"], 2 / 3)
+                self.assertEqual(summary["deadline_exact"], {"count": 0, "observed": 0})
+                self.assertEqual(summary["date_only_fabricated_time"], {"count": 0, "observed": 0})
+
+
+class V2RunnerTests(OfflineTest):
+    def test_v2_dry_run_plans_130_evaluations_within_budget_without_a_ledger(self):
+        status, stdout, stderr = self.cli("--dry-run", "--arm", "v2", "--budget-usd", "0.05",
+                                          "--env-file", self.root / "absent")
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertIn("10 PDFs, 13 arms, 130 planned evaluations", stdout)
+        plan = self.artifact("dry-run.json")
+        self.assertTrue(plan["budget_fits"])
+        self.assertLessEqual(Decimal(plan["estimated_usd"]), Decimal("0.05"))
+        self.assertEqual(list(plan["arms"]), list(providers.V2_ARMS))
+        for name, arm in plan["arms"].items():
+            with self.subTest(arm=name):
+                self.assertEqual(arm["schema_kind"], providers.V2_ARMS[name].schema_kind)
+                self.assertEqual(set(arm["estimated_case_usd"]), set(EXPECTED))
+                if arm["requested_model"].endswith(":free"):
+                    self.assertEqual(arm["estimated_usd"], "0")
+                    self.assertEqual(set(arm["estimated_case_usd"].values()), {"0"})
+        self.assertFalse((self.out / "spend-ledger.json").exists())
+
+    def test_v2_selection_expands_in_order_and_deduplicates_individual_arms(self):
+        args = run.arguments(["--arm", "liquid_d12_text", "--arm", "v2", "--arm", "liquid_d12_text",
+                              "--arm", "gpt6_luna_text"])
+        self.assertEqual(args.arms, list(dict.fromkeys(["liquid_d12_text", *providers.V2_ARMS, "gpt6_luna_text"])))
+        self.assertEqual(run.arguments(["--arm", "all"]).arms, list(providers.ARMS))
+
+    def test_openrouter_extractions_require_credentials_even_for_free_arms(self):
+        with patch("run.REPO", self.root), patch.dict(os.environ, {}, clear=True):
+            for name in ("gpt6_luna_text", "liquid_d12_text", "pplx_decider_flash_text"):
+                with self.subTest(arm=name):
+                    with self.assertRaisesRegex(EvaluationError, "Missing environment variables: OPENROUTER_API_KEY"):
+                        run.credentials([name], None)
+
+    def test_free_extractions_reserve_and_settle_zero_and_record_provider(self):
+        name = "pplx_decider_text"
+        expected = EXPECTED[PT_CASE]
+        quote = expected.printed_deadline
+        document = self.document(PT_CASE)
+        start = document.text.index(quote)
+        answers = {
+            "course_name": {"value": expected.course_name}, "assessment_name": {"value": expected.assessment_name},
+            "deadline_text": {"value": quote, "span": [start, start + len(quote)]},
+        }
+
+        def mock_post(arm, doc, env):
+            pending = Ledger(self.out).entries[-1]
+            self.assertEqual(pending["status"], "reserved")
+            self.assertEqual((pending["estimated_usd"], pending["accounted_usd"]), ("0", "0"))
+            if doc.case == PT_CASE:
+                return {"model": arm.model, "provider": "offline-route", "answers": answers, "usage": {"cost": 0}}
+            return {"model": arm.model, "provider": {"name": "invalid"},
+                    "answers": {field: {"value": None} for field in answers}}
+
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "offline-token"}), patch("run.post", side_effect=mock_post):
+            status, stdout, stderr = self.cli("--arm", name, "--cases", PT_CASE, NEGATIVE, "--budget-usd", "0")
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertIn("1/1 deadlines exact, 1/1 all-fields exact, neg deadline FPR 0.0%, "
+                      "0 errors, 0 budget skips, cost $0", stdout)
+        arm = self.artifact("report.json")["arms"][name]
+        first, second = arm["results"]
+        self.assertEqual((first["served_provider"], second["served_provider"]), ("offline-route", None))
+        self.assertEqual((first["cost_source"], second["cost_source"]), ("provider_usage", "free_tier"))
+        self.assertEqual(first["raw_response"]["answers"], answers)
+        self.assertEqual(first["raw_values"], {field: answer["value"] for field, answer in answers.items()})
+        summary = arm["summary"]
+        self.assertEqual(summary["served_providers"], ["offline-route"])
+        self.assertEqual(summary["schema_kind"], "text_span")
+        self.assertEqual(summary["cost_per_deadline_exact_usd"], "0")
+        self.assertEqual(summary["cost_per_all_fields_exact_usd"], "0")
+        self.assertEqual(summary["native_spans"]["deadline_text"]["span_exact"], {"count": 1, "observed": 1})
+        self.assertEqual(summary["verbatim_grounding"]["deadline_span_exact"], {"count": 1, "observed": 1})
+        self.assertEqual(summary["abstention"]["positive_missing_due_time"]["raw_value_null"],
+                         {"count": 0, "observed": 0})
+        ledger = Ledger(self.out)
+        self.assertEqual(ledger.total, Decimal("0"))
+        self.assertEqual([(entry["status"], entry["accounted_usd"]) for entry in ledger.entries],
+                         [("settled", "0"), ("settled", "0")])
 
 
 if __name__ == "__main__":

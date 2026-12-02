@@ -3,8 +3,10 @@
 import base64
 import json
 import re
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from math import isfinite
 from urllib.parse import unquote
 
 import requests
@@ -51,6 +53,45 @@ INSTRUCTIONS = {
         "Copie o menor trecho literal com a data vigente da avaliação no plano e, se houver, o horário, senão null."
     ),
 }
+V1_SCHEMA = "v1_five_field"
+NAME_FIELDS = {"course_name": "text", "assessment_name": "text"}
+SCHEMA_FIELDS = {
+    V1_SCHEMA: FIELD_TYPES,
+    "typed_date_time": {**NAME_FIELDS, "due_date": "date", "due_time": "time"},
+    "typed_datetime": {**NAME_FIELDS, "due_datetime": "datetime"},
+    "liquid_date_text_time": {**NAME_FIELDS, "due_date": "date", "due_time": "text"},
+    "text_span": {**NAME_FIELDS, "deadline_text": "text"},
+}
+V2_INSTRUCTIONS = {
+    "course_name": (
+        "Copy the course title without its code if the official syllabus has a dated graded task, else null. "
+        "Copie o título sem código se o plano oficial tiver avaliação com data, senão null."
+    ),
+    "assessment_name": (
+        "Copy the graded task name for the current syllabus deadline, else null. "
+        "Copie o nome da avaliação com prazo vigente no plano oficial, senão null."
+    ),
+    "due_date": (
+        "Use the current graded syllabus deadline date after corrections, else null. "
+        "Use a data vigente da avaliação no plano oficial após retificações, senão null."
+    ),
+    "due_time": (
+        "Use the time of the current graded syllabus deadline, else null. "
+        "Use a hora vigente da avaliação no plano oficial, senão null."
+    ),
+    "due_datetime": (
+        "Use the current graded syllabus deadline after corrections. Date alone if no time. Return null if undated. "
+        "Use o prazo vigente da avaliação no plano oficial após retificações. Só data se não houver hora. Use null sem data."
+    ),
+    "deadline_text": (
+        "Copy the shortest syllabus passage with the current graded deadline date and any time, else null. "
+        "Copie o menor trecho do plano oficial com a data vigente da avaliação e a hora, se houver, senão null."
+    ),
+}
+SOURCE_TIME_INSTRUCTIONS = (
+    "Copy the time as written in the current graded syllabus deadline, else null. "
+    "Copie a hora do prazo vigente da avaliação como consta no plano oficial, senão null."
+)
 CF_FLASH = "clairic-flash"
 CF_27B = "clairic"
 LUNA = "openai/gpt-6-luna"
@@ -64,23 +105,76 @@ class Arm:
     media: str
     input_per_million: Decimal = Decimal("0")
     output_per_million: Decimal = Decimal("0")
+    backend: str = "deterministic"
+    schema_kind: str = V1_SCHEMA
 
     def cost(self, input_tokens, output_tokens):
         return (self.input_per_million * input_tokens + self.output_per_million * output_tokens) / 1_000_000
 
     @property
     def cloudflare(self):
-        return self.model in (CF_FLASH, CF_27B)
+        return self.backend == "cloudflare"
+
+    @property
+    def field_types(self):
+        return SCHEMA_FIELDS[self.schema_kind]
 
 
 ARMS = {
     "poppler_rules": Arm("poppler_rules", "text"),
-    "clairic_flash_text": Arm(CF_FLASH, "text", Decimal("0.10")),
-    "clairic_flash_pdf": Arm(CF_FLASH, "pdf", Decimal("0.10")),
-    "clairic_27b_text": Arm(CF_27B, "text", Decimal("0.24")),
-    "clairic_27b_pdf": Arm(CF_27B, "pdf", Decimal("0.24")),
-    "gpt6_luna_text": Arm(LUNA, "text", Decimal("0.10"), Decimal("0.50")),
+    "clairic_flash_text": Arm(CF_FLASH, "text", Decimal("0.10"), backend="cloudflare"),
+    "clairic_flash_pdf": Arm(CF_FLASH, "pdf", Decimal("0.10"), backend="cloudflare"),
+    "clairic_27b_text": Arm(CF_27B, "text", Decimal("0.24"), backend="cloudflare"),
+    "clairic_27b_pdf": Arm(CF_27B, "pdf", Decimal("0.24"), backend="cloudflare"),
+    "gpt6_luna_text": Arm(LUNA, "text", Decimal("0.10"), Decimal("0.50"), backend="openrouter_chat"),
 }
+
+
+def text_arm(backend, model, schema_kind, input_price, output_price="0"):
+    return Arm(model, "text", Decimal(input_price), Decimal(output_price), backend, schema_kind)
+
+
+V2_ARMS = {
+    "clairic_flash_text_v2": text_arm("cloudflare", CF_FLASH, "typed_date_time", "0.10"),
+    "clairic_27b_text_v2": text_arm("cloudflare", CF_27B, "typed_date_time", "0.24"),
+    "clairic_flash_text_dt": text_arm("cloudflare", CF_FLASH, "typed_datetime", "0.10"),
+    "clairic_27b_text_dt": text_arm("cloudflare", CF_27B, "typed_datetime", "0.24"),
+    "liquid_d12_text": text_arm("openrouter_extractions", "liquid/d1.2", "liquid_date_text_time", "0.02"),
+    "liquid_d12_ultra_text": text_arm(
+        "openrouter_extractions", "liquid/d1.2-ultra", "liquid_date_text_time", "0.042",
+    ),
+    "schematron_small_text": text_arm(
+        "openrouter_extractions", "inference-net/schematron-v2-small", "typed_date_time", "0.05", "0.23",
+    ),
+    "schematron_turbo_text": text_arm(
+        "openrouter_extractions", "inference-net/schematron-v2-turbo", "typed_date_time", "0.03", "0.15",
+    ),
+    "schematron_small_text_dt": text_arm(
+        "openrouter_extractions", "inference-net/schematron-v2-small", "typed_datetime", "0.05", "0.23",
+    ),
+    "schematron_turbo_text_dt": text_arm(
+        "openrouter_extractions", "inference-net/schematron-v2-turbo", "typed_datetime", "0.03", "0.15",
+    ),
+    "pplx_decider_text": text_arm("openrouter_extractions", "perplexity/pplx-decider-v1.3:free", "text_span", "0"),
+    "pplx_decider_flash_text": text_arm(
+        "openrouter_extractions", "perplexity/pplx-decider-flash-v1.3:free", "text_span", "0",
+    ),
+    "scaledown_extract_text": text_arm("openrouter_extractions", "scaledown/extract", "text_span", "0.04"),
+}
+ALL_ARMS = {**ARMS, **V2_ARMS}
+
+
+def v2_fields(arm):
+    fields = {}
+    for field, kind in arm.field_types.items():
+        instructions = SOURCE_TIME_INSTRUCTIONS if field == "due_time" and kind == "text" else V2_INSTRUCTIONS[field]
+        spec = {"type": kind, "instructions": instructions}
+        if arm.cloudflare:
+            spec["nullable"] = True
+            if kind != "text":
+                spec["source_only"] = False
+        fields[field] = spec
+    return fields
 
 
 def cloudflare_fields():
@@ -91,6 +185,9 @@ def cloudflare_fields():
 
 
 def cloudflare_payload(arm, document):
+    if arm.schema_kind != V1_SCHEMA:
+        return {"model": arm.model, "state": document.text, "fields": v2_fields(arm),
+                "options": {"return_state_text": True}}
     payload = {"model": arm.model, "fields": cloudflare_fields(), "options": {"return_state_text": True}}
     if arm.media == "text":
         payload["state"] = document.text
@@ -104,6 +201,10 @@ def cloudflare_payload(arm, document):
             "base64": base64.b64encode(document.native_pdf).decode("ascii"),
         }]
     return payload
+
+
+def openrouter_extractions_payload(arm, document):
+    return {"model": arm.model, "state": document.text, "fields": v2_fields(arm)}
 
 
 def luna_payload(document):
@@ -136,14 +237,20 @@ def luna_payload(document):
 
 
 def estimated_charge(arm, document):
+    if not (arm.input_per_million or arm.output_per_million):
+        return Decimal("0")
     if arm.cloudflare:
         # Estimate from UTF-8 bytes plus a schema pass and a rendered-page allowance.
         # Provider retries can still exceed this estimate.
-        field_bytes = len(json.dumps(cloudflare_fields(), ensure_ascii=False).encode("utf-8"))
+        fields = cloudflare_fields() if arm.schema_kind == V1_SCHEMA else v2_fields(arm)
+        field_bytes = len(json.dumps(fields, ensure_ascii=False).encode("utf-8"))
         prompt = len(document.text.encode("utf-8")) + field_bytes + 512
         if arm.media == "pdf":
             prompt += 4096 * document.pages
         return arm.cost(prompt * 2, 0)
+    if arm.backend == "openrouter_extractions":
+        payload = json.dumps(openrouter_extractions_payload(arm, document), ensure_ascii=False).encode("utf-8")
+        return arm.cost(len(payload) * 2, 256 if arm.output_per_million else 0)
     if arm.model == LUNA:
         payload = json.dumps(luna_payload(document), ensure_ascii=False).encode("utf-8")
         return arm.cost(len(payload), LUNA_MAX_TOKENS)
@@ -202,17 +309,29 @@ def post(arm, document, env):
         url = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/cloudflare/{arm.model}"
         token = env["CLOUDFLARE_API_TOKEN"]
         payload = cloudflare_payload(arm, document)
+    elif arm.backend == "openrouter_extractions":
+        url = "https://openrouter.ai/api/alpha/extractions"
+        token = env["OPENROUTER_API_KEY"]
+        payload = openrouter_extractions_payload(arm, document)
     else:
         url = "https://openrouter.ai/api/v1/chat/completions"
         token = env["OPENROUTER_API_KEY"]
         payload = luna_payload(document)
-    try:
-        response = requests.post(
-            url, json=payload, headers={"Authorization": f"Bearer {token}"},
-            timeout=(10, 120), allow_redirects=False,
-        )
-    except requests.RequestException:
-        raise EvaluationError("Provider request failed") from None
+    for fallback_delay in (2, 5, None):
+        try:
+            response = requests.post(
+                url, json=payload, headers={"Authorization": f"Bearer {token}"},
+                timeout=(10, 120), allow_redirects=False,
+            )
+        except requests.RequestException:
+            raise EvaluationError("Provider request failed") from None
+        if response.status_code != 429 or fallback_delay is None:
+            break
+        try:
+            retry_after = float(response.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            retry_after = fallback_delay
+        time.sleep(min(retry_after, 10) if isfinite(retry_after) and retry_after >= 0 else fallback_delay)
     try:
         body = response.json()
     except ValueError:
@@ -241,6 +360,7 @@ def usage_and_charge(arm, response):
     if arm.model == LUNA:
         usage["input_tokens"] = nonnegative_int(raw_usage.get("prompt_tokens"))
         usage["output_tokens"] = nonnegative_int(raw_usage.get("completion_tokens"))
+    if arm.model == LUNA or arm.backend == "openrouter_extractions":
         try:
             cost = Decimal(str(raw_usage.get("cost")))
         except InvalidOperation:
@@ -251,6 +371,8 @@ def usage_and_charge(arm, response):
     output_tokens = usage["output_tokens"]
     if input_tokens is not None and (output_tokens is not None or not arm.output_per_million):
         return usage, arm.cost(input_tokens, output_tokens or 0), "token_pricing"
+    if arm.backend == "openrouter_extractions" and not (arm.input_per_million or arm.output_per_million):
+        return usage, Decimal("0"), "free_tier"
     return usage, None, "unavailable"
 
 
@@ -268,13 +390,14 @@ def truncation(arm, response):
 
 
 def parse(arm, response, document):
-    if arm.cloudflare:
+    if arm.cloudflare or arm.backend == "openrouter_extractions":
+        provider = "Cloudflare" if arm.cloudflare else "OpenRouter Extractions"
         answers = response.get("answers")
         if not isinstance(answers, dict):
-            raise EvaluationError("Cloudflare result has no answers object")
+            raise EvaluationError(f"{provider} result has no answers object")
         if any(not isinstance(answers.get(field), dict) or "value" not in answers[field]
-               for field in FIELD_TYPES):
-            raise EvaluationError("Cloudflare result is missing a requested field or raw value")
+               for field in arm.field_types):
+            raise EvaluationError(f"{provider} result is missing a requested field or raw value")
         return answers, response.get("state_text")
 
     if arm.model == "poppler_rules":
