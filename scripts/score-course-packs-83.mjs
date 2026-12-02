@@ -12,9 +12,10 @@ function markdown(report) {
     '| Partition | Representation | Tuple recall | Exact date/time | Authority | Citation | Omitted | Wrong pairing | False additions | Missing-date false answers | Scan flags | Mean / median ms | Spend USD |',
     '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'];
   const percent = value => value === null ? 'n/a' : `${(value * 100).toFixed(1)}%`;
+  const time = value => value?.toFixed(2) ?? 'n/a';
   for (const [partition, representations] of Object.entries(report.strata)) {
     for (const [representation, row] of Object.entries(representations)) {
-      lines.push(`| ${partition} | ${representation} | ${percent(row.tupleRecall)} | ${percent(row.exactDateTimeAccuracy)} | ${percent(row.versionAuthorityAccuracy)} | ${percent(row.citationAccuracy)} | ${row.omittedAssessments} | ${row.wrongItemPairing} | ${row.falseAdditions} | ${percent(row.falseAnswerRateOnMissing)} | ${percent(row.scannedPageFlaggedRate)} | ${row.latencyMs.mean?.toFixed(2)} / ${row.latencyMs.median?.toFixed(2)} | ${row.spendUsd} |`);
+      lines.push(`| ${partition} | ${representation} | ${percent(row.tupleRecall)} | ${percent(row.exactDateTimeAccuracy)} | ${percent(row.versionAuthorityAccuracy)} | ${percent(row.citationAccuracy)} | ${row.omittedAssessments} | ${row.wrongItemPairing} | ${row.falseAdditions} | ${percent(row.falseAnswerRateOnMissing)} | ${percent(row.scannedPageFlaggedRate)} | ${time(row.latencyMs.mean)} / ${time(row.latencyMs.median)} | ${row.spendUsd} |`);
     }
   }
   return lines.join('\n') + '\n';

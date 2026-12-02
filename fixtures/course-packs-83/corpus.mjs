@@ -148,7 +148,7 @@ export const annotations = [
 export const cases = [
   {
     id: 'pack83-pt-ordinary-plan', locale: 'pt-BR', tuple: 'ordinary-prova-1', student: 'livia-sarga',
-    name: 'Lívia Sarga', canaryGuid: 'ffc0c726-9476-4aa0-87ee-218bfe7ff9be', clock: '2026-09-29',
+    name: 'Lívia Sarga', canaryGuid: 'ffc0c726-9476-4aa0-87ee-218bfe7ff9be', clock: '2026-09-22',
     archetype: 'compound_mixed_intent',
     initialRequest: 'A primeira prova de Cartografia Sonora está chegando, e eu queria encaixar duas horas por semana para a Prova 1. De terça a quinta eu consigo das 18h às 20h. Faço blocos de no máximo uma hora por dia, com quinze minutos de pausa. Dá para usar a ementa e me mostrar um plano até sexta, 2 de outubro, sem mexer na agenda?',
     frictionMove: 'Dia 1º de outubro vou cobrir o turno de uma colega. Tira só essa quinta do plano, por favor. Nas outras quintas sigo livre.',

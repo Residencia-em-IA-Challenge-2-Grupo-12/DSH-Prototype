@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadCaseBundle } from '../src/eval-v2/case-schema.mjs';
 import { scanContamination } from '../src/eval-v2/contamination.mjs';
-import { runCoursePackBaseline, scoreCoursePack } from '../src/eval-v2/course-packs-83-baseline.mjs';
+import { buildCoursePackInput, extractCoursePack, runCoursePackBaseline, scoreCoursePack } from '../src/eval-v2/course-packs-83-baseline.mjs';
 import { checkLookupPreload, containsWords } from '../src/eval-v2/preload.mjs';
 import { preflightBundle } from '../scripts/compare-architectures.mjs';
 
@@ -121,8 +121,11 @@ test('baseline reports both representations separately with measured latency and
     const heldOut = result.strata.held_out;
     assert.equal(heldOut.whole_document.tupleRecall, 1);
     assert.equal(heldOut.whole_document.exactDateTimeAccuracy, 1);
-    assert.equal(heldOut.page_shortlist.assessmentRecall, 1);
-    assert.equal(heldOut.page_shortlist.tupleRecall, 5 / 6);
+    assert.equal(heldOut.page_shortlist.assessmentRecall, 3 / 6);
+    assert.equal(heldOut.page_shortlist.tupleRecall, 3 / 6);
+    const splitPack = result.rows.find(row => row.packId === 'pt-heldout-split-pack' && row.representation === 'page_shortlist');
+    assert.ok(splitPack.predictions.length > 0);
+    assert.ok(splitPack.predictions.every(row => row.course === null));
     assert.ok(heldOut.page_shortlist.versionAuthorityAccuracy < heldOut.whole_document.versionAuthorityAccuracy);
     assert.equal(heldOut.page_shortlist.scannedPageFlaggedRate, 1);
     assert.equal(heldOut.whole_document.falseAnswerRateOnMissing, 0);
@@ -181,4 +184,41 @@ test('each dev bundle passes schema, real preload, lookup isolation and contamin
     }
   }
   assert.deepEqual(await scanContamination({ bundles: preloads.map(item => item.bundle), preloads }), { clean: true, findings: [] });
+});
+
+test('observable headers resolve amendment precedence in both orders without manifest metadata', () => {
+  const page = (sourcePath, text, physicalPage = 1) => ({ sourcePath, physicalPage, printedPageLabel: null, text, scanned: false });
+  const cover = page('course/handbook.pdf', 'Disciplina: História da Cerâmica');
+  const table = page('course/handbook.pdf', 'Calendário de avaliações\nAvaliação   Prazo\nResenha   05/12/2026 às 12:30', 2);
+  const notice = page('course/notice.txt', 'História da Cerâmica | Aviso de retificação\nResenha: 06/12/2026 às 14:00');
+  for (const representation of ['whole_document', 'page_shortlist']) {
+    for (const pages of [[cover, table, notice], [notice, cover, table]]) {
+      const result = extractCoursePack(buildCoursePackInput(pages, representation, 3));
+      assert.deepEqual(result.candidates.map(item => item.authority).sort(), ['amendment', 'original']);
+      assert.deepEqual(result.predictions.map(({ course, authority, dueDate }) => [course, authority, dueDate]),
+        [['História da Cerâmica', 'amendment', '2026-12-06']]);
+    }
+  }
+  const withoutCover = extractCoursePack(buildCoursePackInput([cover, table], 'page_shortlist', 1));
+  assert.equal(withoutCover.predictions[0].course, null);
+});
+
+test('scoring keeps the first dated prediction and counts duplicate extras', async () => {
+  const { tuples } = await readJson('ground-truth.json');
+  const [dated, missing] = [tuples.find(tuple => tuple.tupleId === 'ordinary-prova-1'), tuples.find(tuple => tuple.expectedAbstention)];
+  const counts = scoreCoursePack({ tuples: [dated, missing], predictions: [
+    dated, { ...dated, dueDate: '2026-12-01' }, missing, { ...missing, dueDate: '2026-12-02' },
+  ], scannedPages: [], scannedPageNotices: [] });
+  assert.equal(counts.exactTuples, 1);
+  assert.equal(counts.matchedPositives, 1);
+  assert.equal(counts.falseAdditions, 2);
+  assert.equal(counts.falseAnswersOnMissing, 1);
+});
+
+test('score output rejects empty and whitespace-only directories', () => {
+  for (const directory of ['', '   ']) {
+    const result = spawnSync(process.execPath, ['scripts/score-course-packs-83.mjs', '--out-dir', directory], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /paths must be nonempty/);
+  }
 });

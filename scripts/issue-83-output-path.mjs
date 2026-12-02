@@ -21,6 +21,7 @@ async function canonicalPath(candidate) {
 }
 
 export async function outsideGitPath(value, repoRoot) {
+  if (typeof value !== 'string' || !value.trim()) throw gitError('Output and budget paths must be nonempty');
   if (hasGitComponent(value)) throw gitError('Output and budget paths must be outside .git/');
   const candidate = await canonicalPath(path.resolve(value));
   const gitDirectories = await Promise.all(['--git-dir', '--git-common-dir'].map(flag => {

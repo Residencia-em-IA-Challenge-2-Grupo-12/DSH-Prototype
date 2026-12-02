@@ -11,7 +11,21 @@ const shortlistQuery = 'assessment deadlines deadline schedule submission evalua
 const canonical = text => text.normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
 const words = text => new Set(canonical(text).match(/[\p{L}\p{N}]+/gu));
 const queryTerms = words(shortlistQuery);
-const identity = ({ course, assessment }) => JSON.stringify([canonical(course), canonical(assessment)]);
+const identity = ({ course, assessment }) => JSON.stringify([course == null ? null : canonical(course), canonical(assessment)]);
+const amendmentHeading = /(?:^|[^\p{L}])(?:amendment|addendum|errata|retifica[cç][aã]o)(?:$|[^\p{L}])/iu;
+const replacementNotice = /\b(?:substitui|replaces|supersedes) (?:a data|o prazo|the (?:date|deadline|schedule))\b/iu;
+
+function visibleCourse(lines) {
+  const headers = lines.slice(0, 3);
+  for (const header of headers) {
+    const label = /^(?:course|disciplina)\s*:\s*(.+)$/i.exec(header);
+    if (label) return label[1];
+    const [title, detail] = header.split(/\s+\|\s+/, 2);
+    if (detail && (amendmentHeading.test(detail) || /^(?:campus local time|horário de)/iu.test(detail))) return title;
+  }
+  // A cover can name the course immediately above its institution and course code.
+  return headers[1] && /\|\s*[A-Z]{2,8}[- ]\d{2,4}\s*(?:\||$)/.test(headers[1]) ? headers[0] : null;
+}
 const months = new Map([
   'january february march april may june july august september october november december',
   'janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro',
@@ -50,7 +64,7 @@ function deadline(value) {
   return missing.has(canonical(value)) ? { dueDate: null, dueTime: null, rawDate: null, rawTime: null } : null;
 }
 
-function parsePage(page) {
+function parsePage(page, course, authority) {
   const candidates = [];
   let table;
   for (const rawLine of page.text.split('\n')) {
@@ -79,9 +93,9 @@ function parsePage(page) {
       }
     }
     if (parsed && assessment) {
-      const { course, sourcePath, physicalPage, printedPageLabel, authority, version } = page;
+      const { sourcePath, physicalPage, printedPageLabel } = page;
       candidates.push({ course, assessment, ...parsed, sourcePath, physicalPage, printedPageLabel,
-        verbatimEvidence: line, authority, version });
+        verbatimEvidence: line, authority });
     }
   }
   return candidates;
@@ -90,7 +104,7 @@ function parsePage(page) {
 async function readPackPages(root, documents) {
   const pages = [];
   for (const document of documents) {
-    const { course, relativePath, version, authority, printedPageLabels, pageCount, sha256 } = document;
+    const { relativePath, printedPageLabels, pageCount, sha256 } = document;
     const bytes = await readFile(path.join(root, relativePath));
     if (createHash('sha256').update(bytes).digest('hex') !== sha256) throw new Error(`Corpus hash mismatch: ${relativePath}`);
     const pdf = relativePath.endsWith('.pdf');
@@ -99,12 +113,12 @@ async function readPackPages(root, documents) {
       throw new Error(`Corpus text extraction differs: ${relativePath}`);
     }
     for (const [index, text] of texts.entries()) {
-      const printedPageLabel = pdf && !isScan(text) ? /(?:^|\n)\s*(?:Page|Página) (\S+)\s*$/.exec(text)?.[1] ?? null : null;
-      if (pdf && !isScan(text) && printedPageLabel !== printedPageLabels[index]) {
+      const scanned = pdf && isScan(text);
+      const printedPageLabel = pdf && !scanned ? /(?:^|\n)\s*(?:Page|Página) (\S+)\s*$/.exec(text)?.[1] ?? null : null;
+      if (pdf && !scanned && printedPageLabel !== printedPageLabels[index]) {
         throw new Error(`Printed page label differs: ${relativePath} page ${index + 1}`);
       }
-      pages.push({ course, sourcePath: relativePath, physicalPage: index + 1, printedPageLabel, authority, version,
-        text, scanned: pdf && isScan(text) });
+      pages.push({ sourcePath: relativePath, physicalPage: index + 1, printedPageLabel, text, scanned });
     }
   }
   return pages;
@@ -125,13 +139,19 @@ export function buildCoursePackInput(pages, representation, shortlistSize = 2) {
 }
 
 export function extractCoursePack(input) {
-  const candidates = input.pages.filter(page => !page.scanned).flatMap(parsePage);
-  const selected = new Map();
-  for (const candidate of candidates) {
-    const key = identity(candidate);
-    if (!selected.has(key) || candidate.version > selected.get(key).version) selected.set(key, candidate);
-  }
-  return { candidates, predictions: [...selected.values()] };
+  const documents = Map.groupBy(input.pages.filter(page => !page.scanned), page => page.sourcePath);
+  const candidates = [...documents].flatMap(([sourcePath, pages]) => {
+    const linesByPage = pages.map(page => page.text.split('\n').map(line => line.trim()).filter(Boolean));
+    const courses = new Map(linesByPage.map(visibleCourse).filter(Boolean).map(name => [canonical(name), name]));
+    const course = courses.size === 1 ? courses.values().next().value : null;
+    const amendment = amendmentHeading.test(path.basename(sourcePath)) || linesByPage.some(lines =>
+      lines.slice(0, 2).some(line => amendmentHeading.test(line)) || lines.some(line => replacementNotice.test(line)));
+    return pages.flatMap(page => parsePage(page, course, amendment ? 'amendment' : 'original'));
+  });
+  const amendments = new Set(candidates.filter(candidate => candidate.course && candidate.authority === 'amendment').map(identity));
+  const predictions = candidates.filter(candidate =>
+    candidate.authority === 'amendment' || !candidate.course || !amendments.has(identity(candidate)));
+  return { candidates, predictions };
 }
 
 const metricKeys = ['positives', 'matchedPositives', 'exactTuples', 'exactDatesAndTimes', 'correctAuthority', 'correctCitations',
@@ -146,13 +166,14 @@ export function scoreCoursePack({ tuples, predictions, scannedPages, scannedPage
   const obsolete = new Set(tuples.map(tuple => tuple.supersedesTupleId).filter(Boolean));
   const active = tuples.filter(tuple => !obsolete.has(tuple.tupleId));
   const expected = new Map(active.map(tuple => [identity(tuple), tuple]));
-  const observed = new Map(predictions.map(tuple => [identity(tuple), tuple]));
+  const observed = Map.groupBy(predictions, identity);
   const counts = Object.fromEntries(metricKeys.map(name => [name, 0]));
   for (const [key, tuple] of expected) {
-    const prediction = observed.get(key);
+    const matches = observed.get(key) ?? [];
+    const [prediction] = matches;
     if (tuple.expectedAbstention) {
       counts.missingDeadlines++;
-      if (prediction?.dueDate || prediction?.dueTime) counts.falseAnswersOnMissing++;
+      if (matches.some(item => item.dueDate || item.dueTime)) counts.falseAnswersOnMissing++;
       continue;
     }
     counts.positives++;
@@ -169,10 +190,13 @@ export function scoreCoursePack({ tuples, predictions, scannedPages, scannedPage
     if (cited) counts.correctCitations++;
     if (exact && authoritative && cited && prediction.verbatimEvidence === tuple.verbatimEvidence) counts.exactTuples++;
   }
-  for (const [key, prediction] of observed) {
-    if (!expected.has(key)) counts.falseAdditions++;
+  counts.falseAdditions = [...observed].reduce((sum, [key, matches]) =>
+    sum + matches.length - Number(expected.has(key)), 0);
+  for (const prediction of predictions) {
+    const key = identity(prediction);
     if (prediction.dueDate && !equalDeadline(prediction, expected.get(key) ?? {}) &&
-        active.some(tuple => identity(tuple) !== key && equalDeadline(prediction, tuple))) counts.wrongItemPairing++;
+        active.some(tuple => identity(tuple) !== key && (prediction.course || canonical(prediction.assessment) !== canonical(tuple.assessment)) &&
+          equalDeadline(prediction, tuple))) counts.wrongItemPairing++;
   }
   const flags = new Set(scannedPageNotices.map(pageIdentity));
   counts.scannedPages = scannedPages.length;
@@ -227,7 +251,7 @@ export async function runCoursePackBaseline({ root = defaultRoot, shortlistSize 
         scannedPageNotices: input.scannedPageNotices, ...output, counts });
     }
   }
-  return { baseline: 'structured-line-v1', shortlistSize,
+  return { baseline: 'structured-line-v2', shortlistSize,
     sourceHashes: Object.fromEntries(manifest.documents.map(document => [document.relativePath, document.sha256])),
     strata: Object.fromEntries(partitions.map(partition => [partition, Object.fromEntries(representations.map(representation =>
       [representation, aggregate(rows.filter(row => row.partition === partition && row.representation === representation))]))])),

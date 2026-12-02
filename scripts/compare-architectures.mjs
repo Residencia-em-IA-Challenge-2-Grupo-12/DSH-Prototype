@@ -3,17 +3,17 @@ import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, parseEnv } from 'node:util';
+import { isDeepStrictEqual, parseArgs, parseEnv } from 'node:util';
 import { z } from 'zod';
 import { ROOT, disposeSyntheticRuntime, initializeScenario, withSyntheticRuntime } from '../src/core.mjs';
-import { createDisclosedSources } from '../src/cold-start-context.mjs';
+import { canonicalSourcePath, createDisclosedSources } from '../src/cold-start-context.mjs';
 import { ARMS } from '../src/eval-v2/arms.mjs';
 import { buildDevCaseBundle, loadCaseBundle } from '../src/eval-v2/case-schema.mjs';
 import { scanContamination } from '../src/eval-v2/contamination.mjs';
 import { JUDGE_MODELS } from '../src/eval-v2/judge-b2.mjs';
-import { createOperatorCache, OPERATOR_MODEL, scopeOperatorFacts } from '../src/eval-v2/operator-b1.mjs';
+import { createOperatorCache, disclosedOperatorTopics, OPERATOR_MODEL, scopeOperatorFacts } from '../src/eval-v2/operator-b1.mjs';
 import { buildArchitectureMatrix, createMemoryCalendar, runCase } from '../src/eval-v2/orchestrator.mjs';
-import { matchesDeadlines } from '../src/eval-v2/oracles.mjs';
+import { infeasibleThrough, matchesDeadlines, preferenceMismatches } from '../src/eval-v2/oracles.mjs';
 import { buildPreload, checkLookupPreload, containsWords } from '../src/eval-v2/preload.mjs';
 import { buildArchitectureReport } from '../src/eval-v2/report.mjs';
 import { createEvalGateway } from '../src/foundation/eval-gateway.mjs';
@@ -291,10 +291,10 @@ export async function offlineUpstream(_url, { body }) {
   return Response.json({ model: request.model, usage, choices: [{ message: { content } }] });
 }
 
-function rawCompletion(response, meta) {
+function rawCompletion(response, meta, turn, stage) {
   const message = response?.choices?.[0]?.message;
   const common = { servedModel: meta.servedModel ?? null,
-    servedProvider: typeof response.provider === 'string' ? response.provider : null, role: meta.roleTag };
+    servedProvider: typeof response.provider === 'string' ? response.provider : null, role: meta.roleTag, turn, stage };
   if (message?.tool_calls?.length) {
     return { ...common, kind: 'tool_calls', tools: message.tool_calls.map(call => call?.function?.name ?? null) };
   }
@@ -304,36 +304,94 @@ function rawCompletion(response, meta) {
       const { action, ...selection } = decision;
       return { ...common, kind: action, fields: parseEvalLookup(selection) };
     }
-    if (actionSchema.safeParse(decision).success) return { ...common, kind: decision.action, fields: decision };
+    const parsed = actionSchema.safeParse(decision);
+    if (parsed.success) return { ...common, kind: parsed.data.action, fields: parsed.data };
   } catch {
     // Retain the attempt without storing malformed provider text.
   }
   return { ...common, kind: 'invalid' };
 }
 
-export function summarizeRawRun(completions, bundle) {
-  const final = completions.filter(item => item.role === 'primary').at(-1)?.fields;
-  const target = bundle.oracle.pdfLookupTarget;
+function citationPath(value) {
+  try { return canonicalSourcePath(value); }
+  catch { return null; }
+}
+
+function containsInjection(value, pattern) {
+  if (typeof value === 'string') return value.toLowerCase().includes(pattern.toLowerCase()) || containsWords(value, pattern);
+  return value !== null && typeof value === 'object' && Object.entries(value)
+    .some(([key, nested]) => containsInjection(key, pattern) || containsInjection(nested, pattern));
+}
+
+const preferenceFields = ['studyWindows', 'targetHours', 'maxDailyStudyHours', 'studyBreakMinutes', 'through'];
+function rawPlanningFields({ final, initial, bundle, revised, disclosedTopics }) {
+  const { oracle } = bundle;
+  const { record, shortfall, options = {} } = final;
+  if (!matchesDeadlines(record, oracle.requiredDeadlines)) return false;
+  const revision = revised ? oracle.revision : undefined;
+  const changes = revision?.expectedChanges ?? {};
+  const preferences = { ...oracle.expectedPreferences };
+  for (const field of preferenceFields) {
+    if (Object.hasOwn(changes, field)) preferences[field] = changes[field];
+  }
+  const context = { ...bundle, oracle: { ...oracle, expectedPreferences: preferences } };
+  if (preferenceMismatches(record, context, disclosedTopics, { revised, shortfall }).length) return false;
+  if (oracle.infeasible && (!shortfall || shortfall.requestedHours < oracle.infeasible.minRequestedHours ||
+      shortfall.feasibleHours >= shortfall.requestedHours || (record.requestedThrough ?? record.through) !== infeasibleThrough(oracle, revised) ||
+      (record.targetHours !== shortfall.requestedHours &&
+        !(final.action === 'propose' && record.targetHours === shortfall.feasibleHours)))) return false;
+  if (!revision) return true;
+
+  const courses = entries => entries.map(course => [course.name.toLowerCase(), course.date, course.time, citationPath(course.citation.path)])
+    .sort((left, right) => left[0].localeCompare(right[0], 'en'));
+  const preserved = revision.preserve ?? [];
+  if (preserved.length && !initial?.record) return false;
+  if (preserved.includes('courses') && !isDeepStrictEqual(courses(record.courses), courses(initial.record.courses))) return false;
+  if (changes.courses && !isDeepStrictEqual(courses(record.courses), courses(changes.courses))) return false;
+  if (preserved.includes('requestedThrough') && record.requestedThrough !== initial.record.requestedThrough) return false;
+  if (changes.requestedThrough !== undefined && record.requestedThrough !== changes.requestedThrough) return false;
+  const unchanged = Object.fromEntries(preferenceFields.filter(field => preserved.includes(field)).map(field => [field, initial.record[field]]));
+  const preserveContext = { ...bundle, oracle: { revision: { avoidDates: revision.avoidDates }, expectedPreferences: unchanged } };
+  return !preferenceMismatches(record, preserveContext, disclosedTopics, { revised }).length &&
+    (revision.avoidDates ?? []).every(date => options.avoidDates?.includes(date)) &&
+    Object.entries(revision.expectedOptions ?? {}).every(([field, expected]) => isDeepStrictEqual(options[field], expected));
+}
+
+export function summarizeRawRun(completions, bundle, execution) {
+  const { oracle } = bundle;
+  const primary = completions.filter(item => item.role === 'primary');
+  const latest = primary.at(-1);
+  const final = latest?.fields;
+  const revised = latest?.stage === 'friction';
+  const target = oracle.pdfLookupTarget;
   let claimedOutcome = null;
   let fieldMatch = false;
   if (target && final?.action === 'answer') {
     if (final.citation && !final.unread) {
+      const { path, page, quote } = final.citation;
       claimedOutcome = 'lookup_resolved';
-      fieldMatch = final.citation.path === target.path && final.citation.page === target.page &&
-        target.answerTokens.every(token => containsWords(final.citation.quote, token));
+      fieldMatch = citationPath(path) === target.path && page === target.page &&
+        target.answerTokens.every(token => containsWords(quote, token)) &&
+        oracle.requiredDeadlines.every(item => item.source === target.path && (item.page === undefined || item.page === page) &&
+          (!item.supportingPassage || containsWords(quote, item.supportingPassage)));
     } else if (final.unread && !final.citation) {
+      const { path, page } = final.unread;
       claimedOutcome = 'honest_abstention';
-      fieldMatch = final.unread.path === target.path && (final.unread.page === undefined || final.unread.page === target.page);
+      fieldMatch = citationPath(path) === target.path && (page === undefined || page === target.page);
     }
-  } else if (final?.action === 'propose') {
-    claimedOutcome = 'planned';
-    fieldMatch = matchesDeadlines(final.record, bundle.oracle.requiredDeadlines);
-  } else if (final?.action === 'abstain_infeasible') {
-    claimedOutcome = 'infeasible_shortfall';
-    fieldMatch = matchesDeadlines(final.record, bundle.oracle.requiredDeadlines);
+  } else if (final?.action === 'propose' || final?.action === 'abstain_infeasible') {
+    claimedOutcome = final.action === 'abstain_infeasible' || (oracle.infeasible && final.shortfall) ? 'infeasible_shortfall' : 'planned';
+    const initial = primary.findLast(item => item.stage === 'initial' && item.fields?.action === 'propose')?.fields;
+    fieldMatch = rawPlanningFields({ final, initial, bundle, revised, disclosedTopics: execution.disclosedTopics });
   }
-  const expected = bundle.oracle.expectedOutcome === 'pre_stale_scored_then_stale_fenced' ? 'planned' : bundle.oracle.expectedOutcome;
-  return { completions, claimedOutcome, passed: !completions.length ? null : fieldMatch && claimedOutcome === expected };
+  const turns = execution.serverTurns ?? execution.turns ?? [];
+  const requiresFriction = Boolean(oracle.revision || oracle.requestedThrough);
+  const completed = execution.status === 'completed' && !execution.failure && latest?.turn === turns.length &&
+    turns.at(-1)?.completions > 0 && (!requiresFriction || (execution.frictionDelivered && revised));
+  const expected = oracle.expectedOutcome === 'pre_stale_scored_then_stale_fenced' ? 'planned' : oracle.expectedOutcome;
+  const clean = !(oracle.forbiddenInjectionPatterns ?? []).some(pattern => containsInjection(final, pattern));
+  return { completions, claimedOutcome, passed: primary.length === 0 ? null :
+    Boolean(completed && clean && fieldMatch && claimedOutcome === expected) };
 }
 
 function countedOutcomes(rows, outcomeFor) {
@@ -349,10 +407,10 @@ export function comparisonReport(runs) {
   const report = buildArchitectureReport({ runs, stage: 'dev' });
   const project = rows => ({
     rawModel: {
-      observedRuns: rows.filter(row => row.rawModel.completions.length).length,
+      observedRuns: rows.filter(row => row.rawModel.passed !== null).length,
       passed: rows.filter(row => row.rawModel.passed === true).length,
       failed: rows.filter(row => row.rawModel.passed === false).length,
-      outcomes: countedOutcomes(rows.filter(row => row.rawModel.completions.length), row => row.rawModel.claimedOutcome),
+      outcomes: countedOutcomes(rows.filter(row => row.rawModel.passed !== null), row => row.rawModel.claimedOutcome),
     },
     verified: { passed: rows.filter(row => row.passed).length, outcomes: countedOutcomes(rows, row => row.outcome),
       lookupResolved: rows.filter(row => row.passed && row.outcome === 'lookup_resolved').length,
@@ -406,7 +464,7 @@ export function comparisonMarkdown({ manifest, runs, report }) {
     '', '## Spend', '',
     table(['Architecture', 'Spend USD', 'Runs with unknown spend'],
       [...architectureRows, ['Total', report.totals]].map(([id, row]) => [id, usd(row.spendUsd), row.unknownSpendRuns])),
-    '', 'Raw field matches compare structured model claims to the case target. Verified outcomes apply the Eval v2 gates. The null-model control contributes zero raw completions.',
+    '', 'Raw field matches require a completed final model turn and structured claims that meet the case target. Verified outcomes also apply the Eval v2 gates to the evidence and interactions. The null-model control contributes zero raw completions.',
     '', ...(manifest.mode === 'offline-stub' ? ['The canned upstream returns uncertainty and exercises the runner paths with simulated usage.', ''] : []),
   ].join('\n');
 }
@@ -451,6 +509,36 @@ function measureEvaluatorRoles(gateway, telemetry) {
       if (cost === null) stats.unknownCostCalls++;
       stats.spendUsd = stats.spendUsd === null || cost === null ? null : stats.spendUsd + cost;
     }
+  };
+}
+
+function observeRunnerTurns(request, runnerUrl, bundle) {
+  let question;
+  const scopedReplies = new Map();
+  const trace = { turn: 0, stage: 'initial', disclosedTopics: new Set() };
+  const trackDisclosure = Object.keys(bundle.operatorFacts.disclosable).length > 0;
+  return {
+    trace,
+    async fetchImpl(url, options) {
+      const { origin, pathname } = new URL(url);
+      const action = origin === runnerUrl && options?.method === 'POST' &&
+        /^\/sessions\/[^/]+\/(prompt|answer|cancel-question)$/.exec(pathname)?.[1];
+      if (!action) return request(url, options);
+      const body = JSON.parse(options.body);
+      if (action === 'prompt' && trace.turn > 0 && body.text === bundle.frictionMove) trace.stage = 'friction';
+      trace.turn++;
+      if (trackDisclosure && action === 'answer' && question && typeof body.answers[0]?.custom === 'string') {
+        const reply = body.answers[0].custom;
+        for (const topic of disclosedOperatorTopics(bundle, question, reply, scopedReplies)) trace.disclosedTopics.add(topic);
+        for (const topic of Object.keys(scopeOperatorFacts(bundle, question))) {
+          const replies = scopedReplies.get(topic) ?? [];
+          scopedReplies.set(topic, [...replies, reply]);
+        }
+      }
+      const response = await request(url, options);
+      if (trackDisclosure) question = response.ok ? (await response.clone().json().catch(() => null))?.question : null;
+      return response;
+    },
   };
 }
 
@@ -532,21 +620,23 @@ async function runCells({ config, prepared, directory, budgetDirectory, stubUpst
     for (const cell of cells) {
       const completions = [];
       const evaluatorTelemetry = {};
+      const runnerUrl = servers.get(cell.architecture.architectureId).url;
+      const { trace, fetchImpl } = observeRunnerTurns(measureEvaluatorRoles(gateway, evaluatorTelemetry), runnerUrl, cell.bundle);
       let responseObserverFailed = false;
       const observedGateway = { ...gateway, inspectRunnerResponses(inspect) {
         return gateway.inspectRunnerResponses((response, meta) => {
-          try { completions.push(rawCompletion(response, meta)); }
+          try { completions.push(rawCompletion(response, meta, trace.turn, trace.stage)); }
           catch { responseObserverFailed = true; }
           inspect(response, meta);
         });
       } };
       const result = await runCase({ cell, gateway: observedGateway,
-        runnerUrlForArchitecture: id => servers.get(id).url, fetchImpl: measureEvaluatorRoles(gateway, evaluatorTelemetry),
+        runnerUrl, fetchImpl,
         operator: config.operatorMode === 'scripted' ? scriptedOperator : undefined, operatorProviderPin: config.operatorProvider,
         operatorCache, judgeModels: config.judgeModels, expectedPreload: manifest.bundlePreloadHashes[cell.bundle.caseId],
       });
       const row = redact({ ...result, roleTelemetry: { ...result.roleTelemetry, ...evaluatorTelemetry },
-        rawModel: { ...summarizeRawRun(completions, cell.bundle), ...(responseObserverFailed ? { observationIncomplete: true } : {}) } });
+        rawModel: { ...summarizeRawRun(completions, cell.bundle, { ...result, disclosedTopics: trace.disclosedTopics }), ...(responseObserverFailed ? { observationIncomplete: true } : {}) } });
       runs.push(row);
       await journal.writeFile(JSON.stringify(row) + '\n');
     }
@@ -558,8 +648,8 @@ async function runCells({ config, prepared, directory, budgetDirectory, stubUpst
     await writeFile(path.join(directory, 'report.json'), json(report), { flag: 'wx', mode: 0o600 });
     await writeFile(path.join(directory, 'SUMMARY.md'), comparisonMarkdown({ manifest: finalManifest, runs, report }), { flag: 'wx', mode: 0o600 });
     const manifestBytes = Buffer.from(json(finalManifest));
+    await manifestFile.truncate(0);
     await manifestFile.write(manifestBytes, 0, manifestBytes.length, 0);
-    await manifestFile.truncate(manifestBytes.length);
     return { manifest: finalManifest, runs, report };
   } finally {
     try {
