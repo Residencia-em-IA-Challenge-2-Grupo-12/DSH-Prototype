@@ -5,7 +5,7 @@ import { validateSourceCitation } from '../cold-start-context.mjs';
 import { startTrustedToolBridge } from '../paired-replay/http-adapter.mjs';
 import { buildOpenAITools } from '../runners/single-agent/tool-definitions.mjs';
 import { createOpenAICompatibleCompleter } from '../runners/single-agent/server.mjs';
-import { candidateSchema, EVAL_TOOL_METHODS, EVAL_MODES, createEvalSession } from '../runners/single-agent/eval-session.mjs';
+import { candidateSchema, EVAL_TOOL_METHODS, EVAL_MODES, createEvalSession, proposalRecordSchema } from '../runners/single-agent/eval-session.mjs';
 import { EVAL_RUNNER_ORIGIN, syntheticHttpUrl } from '../foundation/eval-transport.mjs';
 import { checkRunnerPayload } from './contamination.mjs';
 
@@ -18,8 +18,28 @@ const toolSchemas = {
   list_calendar: z.strictObject({}),
   read_synthetic_file: z.strictObject({ path: pathArg, pageStart: page.optional(), pageEnd: page.optional() }),
   preview_plan: candidateSchema,
-  propose_planning_context: candidateSchema.pick({ record: true }),
+  propose_planning_context: proposalRecordSchema,
 };
+
+// Both records have passed the strict planning schema. Emit paths only, with
+// array positions collapsed so no record values enter the diagnostics.
+function changedRecordFields(before, after) {
+  const fields = new Set();
+  function visit(left, right, path) {
+    if (isDeepStrictEqual(left, right)) return;
+    if (Array.isArray(left) && Array.isArray(right) && left.length === right.length) {
+      left.forEach((item, index) => visit(item, right[index], `${path}[]`));
+    } else if (left && right && !Array.isArray(left) && typeof left === 'object' && typeof right === 'object') {
+      for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+        visit(left[key], right[key], path ? `${path}.${key}` : key);
+      }
+    } else {
+      fields.add(path);
+    }
+  }
+  if (before) visit(before, after, '');
+  return [...fields].sort();
+}
 
 export function armMethods(arm) {
   if (!ARMS.includes(arm)) throw new Error('Unknown challenger');
@@ -32,13 +52,16 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
   const allowedMethods = armMethods(arm);
   const planningRecords = [];
   const reads = [];
+  const bridgeRejections = [];
   let previews = [];
   let submission;
+  let bridgeReads = 0;
   let lookupAttempts = 0;
   let invalidCitation = false;
   return {
     planningRecords,
     reads,
+    bridgeRejections,
     beginTurn() {
       previews = [];
       submission = null;
@@ -47,13 +70,15 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
     },
     get invalidCitation() { return invalidCitation; },
     get submission() { return submission; },
-    get previews() { return structuredClone(previews); },
+    get bridgeReads() { return bridgeReads; },
+    get previews() { return structuredClone(previews.map(({ preview }) => preview)); },
     service: {
       agent: {
         allowedMethods: () => [...allowedMethods],
         async call(method, { student: requestedStudent, ...input }) {
           if (!allowedMethods.includes(method) || requestedStudent !== student) throw new Error('Agent operation is not available');
-          const lookup = meter?.bridge(method, input);
+          const authorization = meter?.bridge(method, input);
+          const lookup = method === 'read_synthetic_file' ? authorization : undefined;
           inspect?.({ outputs: input });
           if (method === 'verify_source_citation') {
             invalidCitation = true;
@@ -78,15 +103,24 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
               throw new Error('Select at most three pages of one PDF');
             }
           }
-          const prior = method === 'propose_planning_context'
-            ? previews.findLast(item => isDeepStrictEqual(item.record, args.record))
-            : null;
-          if (method === 'propose_planning_context' && !prior) throw new Error('Preview this candidate before proposing it');
+          const turnPreviews = previews;
+          let prior;
+          if (method === 'propose_planning_context') {
+            prior = turnPreviews.findLast(({ candidate }) => authorization?.requiredPreview
+              ? isDeepStrictEqual(candidate, authorization.requiredPreview)
+              : isDeepStrictEqual(candidate.record, input.record));
+            if (!prior) {
+              bridgeRejections.push({ method, code: 'candidate_not_previewed',
+                differingFields: changedRecordFields(turnPreviews.at(-1)?.candidate.record, input.record) });
+              throw new Error('Preview this exact candidate record before proposing it');
+            }
+          }
+          const candidate = method === 'preview_plan' ? structuredClone(input) : undefined;
           if (lookup) lookup.validation = 'source_rejected';
+          if (method === 'read_synthetic_file') bridgeReads++;
           const result = await service.agent.call(method, { ...args, student });
           if (method === 'preview_plan') {
             const { record, ...options } = args;
-            previews.push({ record, options, result });
             // Return only planning diagnostics and reviewable quantities. IDs,
             // timestamps, hashes and internal state never enter the model history.
             const blocks = events => events.map(event => ({ course: event.extendedProperties.private.course,
@@ -95,10 +129,12 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
               findings: result.findings, outlook: result.plan.outlook,
               near: blocks(result.plan.near), tentative: blocks(result.plan.future) };
             inspect?.({ outputs: view });
+            turnPreviews.push({ candidate, preview: { record, options, result } });
+            authorization?.completePreview();
             return view;
           }
           if (prior) {
-            submission = { ...prior, id: result.id };
+            submission = { ...prior.preview, id: result.id };
             return { pendingReview: true };
           }
           inspect?.({ outputs: result });
@@ -147,8 +183,8 @@ export async function startArmSession({
           const response = await complete(request, meta);
           if (completeChat) {
             const resultMeta = architecture && { ...meta, servedModel: response?.model ?? null, elapsedMs: performance.now() - started };
-            meter?.response(response, resultMeta);
             inspectCompletion?.(response, resultMeta);
+            meter?.response(response, resultMeta);
           }
           return response;
         }),

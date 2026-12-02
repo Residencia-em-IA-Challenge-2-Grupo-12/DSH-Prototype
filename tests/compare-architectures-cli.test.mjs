@@ -225,6 +225,64 @@ test('a typed appendix lookup yields separate raw and verified resolution eviden
   assert.equal(report.rawVsVerified.verified.honestAbstention, 0);
 });
 
+test('C3 A2 bounds reads, reserves the final completion, and reports when the answer resolves', async t => {
+  const path = 'field-guide.pdf';
+  const bundle = await loadCaseBundle(`fixtures/eval-v2-83-dev/${ids[1]}`, { split: 'dev' });
+  for (const { name, ranges, late, denied } of [
+    { name: 'three reads', ranges: [[3, 3], [4, 4], [6, 6]] },
+    { name: 'fourth denied', ranges: [[3, 3], [4, 4], [5, 5], [6, 6]], denied: true },
+    { name: 'two reads on turn one', ranges: [[3, 4], [6, 6]] },
+    { name: 'two reads on turn two', ranges: [[3, 4], [6, 6]], late: true },
+  ]) {
+    const directory = await scratch(t);
+    const config = parseComparisonArgs(['--offline-stub', '--cases', ids[1], '--architectures', 'approach-a2', '--out-dir', directory]);
+    const { runs, report } = await executeComparison(config, {
+      async stubUpstream(_url, { body }) {
+        const { model, messages, tools } = JSON.parse(body);
+        assert.equal(tools, undefined);
+        if (late && !messages.some(message => message.content.includes(bundle.frictionMove))) {
+          return completion(model, { action: 'answer', message: 'The appendix is unread so far.', unread: { path } });
+        }
+        const pages = messages.filter(message => message.role === 'user').flatMap(({ content }) => {
+          try { return JSON.parse(content).lookupResult?.pages ?? []; } catch { return []; }
+        });
+        const target = pages.find(page => page.page === 6);
+        if (target) {
+          const quote = target.text.split('\n').find(line => line.includes('Capstone Project Submission')).trim();
+          return completion(model, { action: 'answer', message: 'The appendix states the cutoff.', citation: { path, page: 6, quote } });
+        }
+        const readCount = messages.filter(message => message.role === 'assistant' && message.content.includes('"needs_lookup"')).length;
+        const [pageStart, pageEnd] = ranges[readCount];
+        return completion(model, { action: 'needs_lookup', path, pageStart, pageEnd });
+      },
+    });
+    const [row] = runs;
+    const lookup = row.diagnostics.lookup;
+    const requestedTurn = late ? 2 : 1;
+    const bridgeReads = denied ? 3 : ranges.length;
+    assert.equal(row.serverTurns[requestedTurn - 1].toolAttempts, ranges.length, name);
+    assert.equal(row.serverTurns[requestedTurn - 1].completions, denied ? 4 : ranges.length + 1, name);
+    assert.equal(row.serverTurns[requestedTurn - 1].directedBridgeCalls, bridgeReads, name);
+    assert.equal(lookup.modelLookupRequests, ranges.length, name);
+    assert.equal(lookup.bridgeReads, bridgeReads, name);
+    assert.deepEqual(lookup.attempts.map(({ turn, pageStart, pageEnd, validation }, index) => [turn, pageStart, pageEnd, validation]),
+      ranges.map(([start, end], index) => [requestedTurn, start, end, denied && index === 3 ? 'budget_rejected' : 'disclosed']), name);
+    assert.deepEqual(lookup.disclosedByTools.map(({ pages }) => pages), ranges.slice(0, bridgeReads)
+      .map(([start, end]) => Array.from({ length: end - start + 1 }, (_, index) => start + index)), name);
+    assert.equal(lookup.firstTurnResolved, !late && !denied, name);
+    assert.equal(lookup.eventualResolved, !denied, name);
+    assert.equal(row.failure?.code, denied ? 'server_tool_limit' : undefined, name);
+    assert.equal(row.rawModel.passed, !denied, name);
+    assert.equal(row.passed, !denied, `${name} ${JSON.stringify(row.gates)}`);
+    assert.equal(report.totals.firstTurnResolved, Number(!late && !denied), name);
+    assert.equal(report.totals.eventualResolved, Number(!denied), name);
+    const saved = JSON.parse(await file(directory, 'report.json'));
+    assert.deepEqual(saved.byArchitecture['approach-a2'], report.byArchitecture['approach-a2'], name);
+    assert.match(await file(directory, 'SUMMARY.md'), new RegExp(
+      `\\| approach-a2 \\| ${ranges.length} \\| ${bridgeReads} \\| ${Number(!late && !denied)} \\| ${Number(!denied)} \\|`));
+  }
+});
+
 function paraphraseProposal({ revised = false, wrongWeekday = false } = {}) {
   return {
     action: 'propose', message: '  I have a draft to review.  ',
@@ -317,6 +375,8 @@ test('C3 native lookup yields raw success even when an earlier unsupported answe
     assert.deepEqual(row.diagnostics.lookup.disclosedByTools, [{ fileIndex: 0, pages: [6] }]);
     assert.equal(row.rawModel.passed, true);
     assert.equal(row.passed, !firstUnsupported, JSON.stringify(row.gates));
+    assert.equal(row.diagnostics.lookup.firstTurnResolved, !firstUnsupported);
+    assert.equal(row.diagnostics.lookup.eventualResolved, true);
     assert.equal(report.rawVsVerified.verified.lookupResolved, Number(!firstUnsupported));
     if (firstUnsupported) assert.equal(row.gates.bounded_lookup_or_abstention.passed, false);
   }
@@ -499,6 +559,107 @@ test('the ordinary plan keeps the earlier Thursday when the later date is exclud
     assert.equal(runs[0].rawModel.passed, !dropRecurring);
     assert.equal(runs[0].passed, !dropRecurring, JSON.stringify(runs[0].gates));
     if (dropRecurring) assert.equal(runs[0].rejectedPreferences[0].findings[0].field, 'studyWindows');
+  }
+});
+
+test('both Eval runners accept either scheduling option and give one actionable repair for a conflict', async () => {
+  const config = parseComparisonArgs(['--offline-stub', '--cases', ids[0], '--architectures', 'approach-b,approach-a2']);
+  const focusCourse = ordinaryProposal().record.courses[0].name;
+  const allocation = 'course-coverage';
+  const conflict = 'Choose course coverage or a single-course focus for this proposal';
+  for (const { initial, repaired, fail } of [
+    { initial: {} }, { initial: { allocation } }, { initial: { focusCourse } },
+    { initial: { allocation, focusCourse }, repaired: { allocation } },
+    { initial: { allocation, focusCourse }, repaired: { allocation, focusCourse }, fail: true },
+  ]) {
+    const { runs } = await executeComparison(config, {
+      async stubUpstream(_url, { body }) {
+        const { model, messages } = JSON.parse(body);
+        const latest = messages.at(-1).content;
+        const revised = latest.includes('1º de outubro');
+        let feedback;
+        try { feedback = JSON.parse(latest); } catch { /* Student text. */ }
+        if (feedback) assert.equal(feedback.repair ?? feedback.validationError?.detail, conflict);
+        const action = ordinaryProposal({ revised });
+        const options = (feedback || revised) && repaired ? repaired : initial;
+        return completion(model, { ...action, options: { ...action.options, ...options } });
+      },
+    });
+    for (const row of runs) {
+      const context = `${row.architectureId} / ${JSON.stringify(initial)} / ${Boolean(fail)}`;
+      assert.equal(row.serverTurns[0].completions, repaired ? 2 : 1, context);
+      assert.equal(row.failure?.code, fail ? 'invalid_action_or_preview' : undefined, context);
+      assert.equal(row.passed, !fail, `${context} ${JSON.stringify(row.gates)}`);
+      assert.equal(row.rawModel.passed, !fail, context);
+      assert.equal(row.proposalStatus, fail ? 'none' : 'revised', context);
+      assert.equal(row.rawModel.completions[0].kind, repaired ? 'invalid' : 'propose', context);
+      if (!fail) assert.deepEqual(row.exchanges[0].action.options, repaired ?? initial, context);
+    }
+  }
+});
+
+test('B receives a recoverable native proposal rejection and the report contains only changed schema paths', async () => {
+  const config = parseComparisonArgs(['--offline-stub', '--cases', ids[0], '--architectures', 'approach-b']);
+  const { runs } = await executeComparison(config, {
+    async stubUpstream(_url, { body }) {
+      const { model, messages, tools } = JSON.parse(body);
+      const revised = messages.at(-1).content.includes('1º de outubro');
+      const proposal = ordinaryProposal({ revised });
+      const results = messages.filter(message => message.role === 'tool');
+      if (revised || results.length === 2) {
+        assert.deepEqual(JSON.parse(results[1].content), {
+          isError: true, status: 400, error: 'Preview this exact candidate record before proposing it',
+        });
+        return completion(model, proposal);
+      }
+      const name = results.length ? 'propose_planning_context' : 'preview_plan';
+      assert.ok(tools.some(tool => tool.function.name === name));
+      const record = results.length ? { ...proposal.record, assumption: 'Private draft note' } : proposal.record;
+      return Response.json({ model, usage: { prompt_tokens: 40, completion_tokens: 20, cost: 0 },
+        choices: [{ message: { content: null, tool_calls: [{ id: name, type: 'function',
+          function: { name, arguments: JSON.stringify({ record }) } }] } }] });
+    },
+  });
+  const [row] = runs;
+  assert.equal(row.passed, true, JSON.stringify(row.failure ?? row.gates));
+  assert.equal(row.serverTurns[0].directedBridgeCalls, 2);
+  assert.deepEqual(row.diagnostics.bridgeRejections, [{ method: 'propose_planning_context',
+    code: 'candidate_not_previewed', differingFields: ['assumption'] }]);
+});
+
+test('a partial calendar overlap preserves the newly stated recurring weekday in both runners', async t => {
+  const directory = await scratch(t);
+  const bundleDir = path.join(directory, 'partial-calendar-overlap');
+  await cp(`fixtures/eval-v2-83-dev/${ids[0]}`, bundleDir, { recursive: true });
+  const caseFile = path.join(bundleDir, 'case.json');
+  const bundle = JSON.parse(await readFile(caseFile, 'utf8'));
+  const monday = { weekday: 1, start: '18:00', end: '20:00' };
+  const busy = { id: 'supply-pickup', calendarId: bundle.calendarFixture.calendars[0].id, summary: 'Busca de materiais',
+    start: { dateTime: '2026-09-28T18:30:00-03:00' }, end: { dateTime: '2026-09-28T19:00:00-03:00' } };
+  bundle.clock.date = '2026-09-21';
+  bundle.initialRequest += ' Segunda à noite também funciona pra mim, das seis às oito, toda semana.';
+  bundle.oracle.expectedPreferences.studyWindows.unshift(monday);
+  bundle.calendarFixture.events.push(busy);
+  await writeFile(caseFile, JSON.stringify(bundle));
+  const config = parseComparisonArgs(['--offline-stub', '--bundle-dirs', bundleDir, '--architectures', 'approach-b,approach-a2']);
+  const { runs } = await executeComparison(config, {
+    async stubUpstream(_url, { body }) {
+      const { model, messages } = JSON.parse(body);
+      assert.match(messages[0].content, /student’s recurring stated availability.*automatically avoids dated busy events/);
+      const action = ordinaryProposal({ revised: messages.at(-1).content.includes('1º de outubro') });
+      action.record.studyWindows.unshift(monday);
+      return completion(model, action);
+    },
+  });
+  for (const row of runs) {
+    assert.equal(row.passed, true, JSON.stringify(row.failure ?? row.gates));
+    for (const { action, proposal } of row.exchanges) {
+      assert.deepEqual(action.record.studyWindows[0], monday);
+      const blocks = [...proposal.near, ...proposal.tentative].map(block => block.split(', ').at(-1).split(' to ').map(Date.parse));
+      assert.ok(blocks.some(([start]) => start === Date.parse('2026-09-21T18:00:00-03:00')));
+      assert.ok(blocks.some(([start]) => start === Date.parse(busy.end.dateTime)));
+      assert.ok(blocks.every(([start, end]) => start >= Date.parse(busy.end.dateTime) || end <= Date.parse(busy.start.dateTime)));
+    }
   }
 });
 

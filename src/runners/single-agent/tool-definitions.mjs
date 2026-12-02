@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { planningContextSchema, planningContextSchemaFor } from '../../cold-start-context.mjs';
+import { planningContextSchema, planningContextSchemaFor, recurringAvailabilityDescription } from '../../cold-start-context.mjs';
 import { availabilityOptions } from '../../foundation/availability-preview.mjs';
 
 const askUserQuestionSchema = z.strictObject({
@@ -14,6 +14,19 @@ const askUserQuestionSchema = z.strictObject({
     })).default([]),
   })).min(1).max(6),
 });
+
+export const PLAN_OPTIONS_CONFLICT = 'Choose course coverage or a single-course focus for this proposal';
+export const planOptionFields = {
+  focusCourse: z.string().min(1).max(120).optional().describe('Focus on one course. Omit when allocation is course-coverage.'),
+  allocation: z.literal('course-coverage').optional().describe('Allocate across courses. Omit when focusCourse is set.'),
+};
+export function checkPlanOptions(value, context) {
+  if (Boolean(value.allocation && value.focusCourse)) {
+    context.addIssue({ code: 'custom', path: ['allocation'], message: PLAN_OPTIONS_CONFLICT });
+  }
+}
+
+const evalProposalRule = 'First use preview_plan on the exact unchanged record in this turn. Preview any edited record again before calling this tool. Finishing with JSON action "propose" previews and stages the record automatically.';
 
 const BRIDGE_TOOL_SCHEMAS = {
   list_synthetic_files: {
@@ -117,13 +130,18 @@ export function buildOpenAITools(allowedMethods = [], { schemaCompat = 'standard
     const spec = BRIDGE_TOOL_SCHEMAS[method];
     if (!spec) continue;
     let schema = spec.schema;
+    let description = spec.description;
     if (method === 'propose_planning_context') schema = schema.extend({ record: contextSchema });
     if (method === 'preview_plan') schema = schema.extend({ record: previewCandidateRequired ? contextSchema : contextSchema.optional() });
+    if (schemaProfile === 'eval-v2') {
+      if (method === 'propose_planning_context') description += ' ' + evalProposalRule;
+      if (method === 'preview_plan') schema = schema.extend(planOptionFields).superRefine(checkPlanOptions);
+    }
     tools.push({
       type: 'function',
       function: {
         name: method,
-        description: spec.description,
+        description,
         parameters: toParameters(schema, schemaCompat),
       },
     });
@@ -150,9 +168,11 @@ export function buildSystemPrompt({ student, clock, locale, schemaProfile = 'v1'
       'Ask only about material missing or conflicting decisions using ask_user_question. Study blocks are always 1 hour each (so N sessions/day corresponds to maxDailyStudyHours: N). Once sources and operator inputs determine a feasible plan, submit those normalized inputs directly via propose_planning_context (weekdays are 0=Sunday through 6=Saturday; use the exact course title for courses[].name without task suffixes; keep assumption concise and under 600 characters; its review is the confirmation step — skip extra yes/no questions about resolved facts).',
       'Wait for separate operator confirmation of the pending planning context before calling draft_study_plan. When the operator requests a correction (such as removing a weekday or changing availability/deadlines), reuse confirmed inputs for unchanged fields, submit the updated record via propose_planning_context for review, and wait for confirmation before drafting.',
     ]),
-    ...(schemaProfile === 'v1' ? [
+    ...(schemaProfile === 'eval-v2' ? [
+      recurringAvailabilityDescription,
+    ] : [
       'When the student asks for a plan through a date or for a specific duration, record its inclusive end as requestedThrough, even if it matches the availability end (through). On correction, change only the dates the student changes.',
-    ] : []),
+    ]),
     'Never attempt to write to the calendar directly; calendar approval happens through separate trusted controls.',
   ].join(' ');
 }

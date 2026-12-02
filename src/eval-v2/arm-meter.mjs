@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   actionSchema, completionUsage, EVAL_ARM_LIMITS, EVAL_LIMITS, EVAL_TOOL_METHODS, estimatedInputTokens,
-  parseActionJson, parseEvalLookup,
+  parseEvalActionResponse, parseEvalLookup,
 } from '../runners/single-agent/eval-session.mjs';
 import { normalizeContent } from '../runners/single-agent/agent-loop.mjs';
 
@@ -20,10 +20,11 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
   let unchecked = false;
   let active;
   let allowed = [];
-  let advertised = false;
+  let advertised = new Set();
+  let modelLookupRequests = 0;
+  let modelRequestedRead = false;
   let finalAction;
   let pending;
-  let previewed;
   const roleTelemetry = { primary: emptyRole(), router: emptyRole() };
   const allowedMethods = new Set(comparisonProfile?.allowedMethods);
   const retryCounts = [];
@@ -31,8 +32,8 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
     violation ??= code;
     throw Object.assign(new Error('Evaluator arm budget was violated'), { code });
   }
-  function expect(method, args, directed = false, lookup) {
-    allowed.push({ method, args, directed, lookup });
+  function expect(method, args, { directed = false, lookup, preview } = {}) {
+    allowed.push({ method, args, directed, lookup, preview });
   }
   function lookupAttempt(args, validation = 'pending_bridge') {
     const entry = { turn: turns.length, completion: active.completions,
@@ -44,16 +45,13 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
     try { return JSON.parse(raw); }
     catch { return null; }
   }
-  function parseAction(raw) {
-    try { return parseActionJson(raw); }
-    catch { return null; }
-  }
   function expectAction(value) {
     finalAction = value;
     if (value.citation) expect('verify_source_citation', { citation: value.citation });
     if (['propose', 'abstain_infeasible'].includes(value.action)) {
-      expect('preview_plan', { ...value.options, record: value.record });
-      if (value.action === 'propose') expect('propose_planning_context', { record: value.record });
+      const preview = { args: { ...value.options, record: value.record }, completed: false };
+      expect('preview_plan', preview.args, { preview });
+      if (value.action === 'propose') expect('propose_planning_context', { record: value.record }, { preview });
     }
   }
   function observeCost(cost, meta) {
@@ -73,11 +71,9 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
       if (turns.length >= EVAL_LIMITS.maxUserTurns || active) reject('server_user_turn_limit');
       active = { completions: 0, toolAttempts: 0, inputTokens: 0, generatedTokens: 0, directedBridgeCalls: 0 };
       turns.push(active);
-      if (comparisonProfile) {
-        retryCounts.push(0);
-        finalAction = undefined;
-        previewed = [];
-      }
+      finalAction = undefined;
+      modelRequestedRead = false;
+      if (comparisonProfile) retryCounts.push(0);
     },
     endTurn() {
       if (unchecked) observeCost(null);
@@ -95,6 +91,7 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
       if (violation || !active || unchecked || active.completions >= limits.completions) reject('server_completion_limit');
       allowed = [];
       finalAction = undefined;
+      modelRequestedRead = false;
       const remaining = EVAL_LIMITS.generatedTokens - active.generatedTokens;
       const estimated = estimatedInputTokens(request);
       const decision = comparisonProfile && meta?.routePath === '/v1/systemone';
@@ -102,8 +99,8 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
           estimated > EVAL_LIMITS.inputTokens || active.inputTokens + estimated > EVAL_LIMITS.inputTokens * limits.completions) {
         reject('server_token_limit');
       }
-      advertised = Array.isArray(request.tools) && request.tools.length > 0;
-      if (advertised && (arm !== 'C3' || active.completions === limits.completions - 1 ||
+      advertised = new Set(Array.isArray(request.tools) ? request.tools.map(tool => tool?.function?.name).filter(Boolean) : []);
+      if (advertised.size && (arm !== 'C3' || active.completions === limits.completions - 1 ||
           active.toolAttempts >= limits.toolAttempts)) reject('server_disabled_tools');
       active.completions++;
       if (comparisonProfile) {
@@ -121,9 +118,7 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
       const message = response?.choices?.[0]?.message;
       const calls = message?.tool_calls;
       const content = normalizeContent(message?.content);
-      const raw = parseAction(content);
-      const lookup = arm === 'C1' && (raw?.action === 'needs_lookup' ||
-        (!raw && /"action"\s*:\s*"needs_lookup"/.test(content)));
+      const { raw, lookup } = parseEvalActionResponse(content, arm === 'C1' || (arm === 'C3' && !advertised.size));
       const natives = calls == null ? 0 : Array.isArray(calls) ? calls.length : 1;
       let selection;
       let attempt;
@@ -139,8 +134,13 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
         const args = parse(call.function.arguments);
         return lookupAttempt(args, args && typeof args === 'object' && !Array.isArray(args) ? 'pending_bridge' : 'invalid_arguments');
       }) : [];
+      const requestedReads = (lookup ? 1 : 0) + nativeReads.filter(Boolean).length;
+      modelLookupRequests += requestedReads;
+      modelRequestedRead = requestedReads > 0;
       active.toolAttempts += natives + (lookup ? 1 : 0);
-      if (active.toolAttempts > limits.toolAttempts || (natives && !advertised)) {
+      const unadvertisedNative = natives && (!advertised.size ||
+        (Array.isArray(calls) && calls.some(call => !advertised.has(call?.function?.name))));
+      if (active.toolAttempts > limits.toolAttempts || (lookup && active.completions >= limits.completions) || unadvertisedNative) {
         for (const entry of [attempt, ...nativeReads].filter(Boolean)) entry.validation = 'budget_rejected';
         reject('server_tool_limit');
       }
@@ -163,13 +163,13 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
           const args = parse(call?.function?.arguments);
           const method = call?.function?.name;
           if (EVAL_TOOL_METHODS.includes(method) && args && typeof args === 'object' && !Array.isArray(args)) {
-            expect(method, args, true, nativeReads[index]);
+            expect(method, args, { directed: true, lookup: nativeReads[index] });
           }
         }
       } else if (lookup) {
-        try { expect('read_synthetic_file', parseEvalLookup(selection), true, attempt); }
+        try { expect('read_synthetic_file', parseEvalLookup(selection), { directed: true, lookup: attempt }); }
         catch { attempt.validation = 'invalid_arguments'; }
-      } else if (!lookup) {
+      } else {
         const action = actionSchema.safeParse(raw);
         if (action.success) expectAction(action.data);
       }
@@ -190,7 +190,8 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
       if (violation || !active || unchecked) reject('server_unexpected_bridge_call');
       const index = allowed.findIndex(entry => entry.method === method && isDeepStrictEqual(entry.args, args));
       if (index < 0) {
-        if (!comparisonProfile?.allowDeterministicTransitions || !readOnlyMethods.has(method) || !allowedMethods.has(method)) {
+        if (!comparisonProfile?.allowDeterministicTransitions || !readOnlyMethods.has(method) || !allowedMethods.has(method) ||
+            (method === 'read_synthetic_file' && modelRequestedRead)) {
           reject('server_unexpected_bridge_call');
         }
         const lookup = method === 'read_synthetic_file' ? lookupAttempt(args) : undefined;
@@ -202,11 +203,10 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
       }
       const [entry] = allowed.splice(index, 1);
       if (entry.directed && ++active.directedBridgeCalls > limits.toolAttempts) reject('server_tool_limit');
-      if (comparisonProfile) {
-        if (method === 'preview_plan' && args.record) previewed.push(structuredClone(args.record));
-        if (method === 'propose_planning_context' && !previewed.some(record => isDeepStrictEqual(record, args.record))) {
-          reject('server_unexpected_bridge_call');
-        }
+      if (entry.preview) {
+        if (method === 'preview_plan') return { completePreview() { entry.preview.completed = true; } };
+        if (!entry.preview.completed) reject('server_unexpected_bridge_call');
+        return { requiredPreview: entry.preview.args };
       }
       return entry.lookup;
     },
@@ -215,7 +215,7 @@ export function createArmMeter(arm, { comparisonProfile } = {}) {
       const agrees = turns.length === reported.length && turns.every((turn, index) =>
         fields.every(field => turn[field] - (field === 'completions' ? retryCounts[index] ?? 0 : 0) === reported[index][field]) &&
         (turn.completions > 0 || !comparisonProfile || comparisonProfile.allowZeroCompletionTurn));
-      return { turns, spend, lookups, violation, failure: violation ?? (agrees ? null : 'server_budget_disagreement'),
+      return { turns, spend, lookups, modelLookupRequests, violation, failure: violation ?? (agrees ? null : 'server_budget_disagreement'),
         ...(comparisonProfile ? { roleTelemetry } : {}) };
     },
   };

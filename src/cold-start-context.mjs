@@ -22,6 +22,7 @@ const citation = z.strictObject({
 const window = z.strictObject({
   weekday:z.number().int().min(0).max(6), start:time, end:time,
 }).refine(value=>value.start<value.end,'Study windows must end after they start');
+export const recurringAvailabilityDescription = 'Use studyWindows for the student’s recurring stated availability. Keep each full window even when a one-off or partial-overlap calendar event falls within it. The planner automatically avoids dated busy events.';
 
 const neutralPlanningContextSchema = z.strictObject({
   courses:z.array(z.strictObject({
@@ -31,7 +32,7 @@ const neutralPlanningContextSchema = z.strictObject({
     citation,
     resolution:z.string().trim().min(1).max(450).optional(),
   })).min(1).max(8).describe('Study targets the operator wants time allocated to. Each entry can receive study blocks and cap the planning horizon. Keep context-only milestones in the explanation.'),
-  studyWindows:z.array(window).min(1).max(14),
+  studyWindows:z.array(window).min(1).max(14).describe(recurringAvailabilityDescription),
   targetHours:z.number().int().min(1).max(20).describe('Weekly target study hours per week (not total hours across multiple weeks).'),
   maxDailyStudyHours:z.number().int().min(1).max(8).describe('Maximum one-hour study blocks per day.'),
   studyBreakMinutes:z.number().int().min(0).max(120).describe('Break duration in minutes between consecutive study blocks on the same day.'),

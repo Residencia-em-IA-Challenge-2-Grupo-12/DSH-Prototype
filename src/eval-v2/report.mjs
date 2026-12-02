@@ -248,6 +248,10 @@ function architectureSummary(rows) {
   return {
     ...summary(rows),
     lookupResolved: rows.filter(row => row.passed && row.outcome === 'lookup_resolved').length,
+    firstTurnResolved: rows.filter(row => row.diagnostics?.lookup?.firstTurnResolved).length,
+    eventualResolved: rows.filter(row => row.diagnostics?.lookup?.eventualResolved).length,
+    modelLookupRequests: rows.reduce((sum, row) => sum + (row.diagnostics?.lookup?.modelLookupRequests ?? 0), 0),
+    bridgeReads: rows.reduce((sum, row) => sum + (row.diagnostics?.lookup?.bridgeReads ?? 0), 0),
     honestAbstention: rows.filter(row => row.passed && row.outcome === 'honest_abstention').length,
     elapsedMs: {
       mean: rate(elapsed.reduce((sum, time) => sum + time, 0), elapsed.length),

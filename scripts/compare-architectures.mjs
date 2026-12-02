@@ -405,7 +405,7 @@ function countedOutcomes(rows, outcomeFor) {
 
 export function comparisonReport(runs) {
   const report = buildArchitectureReport({ runs, stage: 'dev' });
-  const project = rows => ({
+  const project = (rows, { lookupResolved, firstTurnResolved, eventualResolved, modelLookupRequests, bridgeReads }) => ({
     rawModel: {
       observedRuns: rows.filter(row => row.rawModel.passed !== null).length,
       passed: rows.filter(row => row.rawModel.passed === true).length,
@@ -413,14 +413,14 @@ export function comparisonReport(runs) {
       outcomes: countedOutcomes(rows.filter(row => row.rawModel.passed !== null), row => row.rawModel.claimedOutcome),
     },
     verified: { passed: rows.filter(row => row.passed).length, outcomes: countedOutcomes(rows, row => row.outcome),
-      lookupResolved: rows.filter(row => row.passed && row.outcome === 'lookup_resolved').length,
+      lookupResolved, firstTurnResolved, eventualResolved, modelLookupRequests, bridgeReads,
       honestAbstention: rows.filter(row => row.passed && row.outcome === 'honest_abstention').length,
       deterministicTurns: rows.reduce((sum, row) => sum + (row.deterministicTurns ?? 0), 0) },
     nullModelBaseline: { runs: rows.filter(row => row.architectureId === 'approach-a2-null').length,
       passed: rows.filter(row => row.architectureId === 'approach-a2-null' && row.passed).length },
   });
-  return { ...report, rawVsVerified: { ...project(runs), byArchitecture: Object.fromEntries(
-    Object.keys(report.byArchitecture).map(id => [id, project(runs.filter(row => row.architectureId === id))])) } };
+  return { ...report, rawVsVerified: { ...project(runs, report.totals), byArchitecture: Object.fromEntries(
+    Object.entries(report.byArchitecture).map(([id, summary]) => [id, project(runs.filter(row => row.architectureId === id), summary)])) } };
 }
 
 const json = value => JSON.stringify(value, null, 2) + '\n';
@@ -450,6 +450,10 @@ export function comparisonMarkdown({ manifest, runs, report }) {
       'Deterministic turns', 'Mean ms', 'Median ms'], architectureRows.map(([id, row]) =>
       [id, row.runs, row.n, report.rawVsVerified.byArchitecture[id].rawModel.passed,
         row.passed, row.lookupResolved, row.honestAbstention, row.deterministicTurns, milliseconds(row.elapsedMs.mean), milliseconds(row.elapsedMs.median)])),
+    '', '## Lookup telemetry', '',
+    table(['Architecture', 'Model lookup requests', 'Bridge reads', 'Resolved on turn 1', 'Resolved on any turn'],
+      [...architectureRows, ['Total', report.totals]].map(([id, row]) =>
+        [id, row.modelLookupRequests, row.bridgeReads, row.firstTurnResolved, row.eventualResolved])),
     '', '## Pairwise head-to-head', '',
     table(['Left', 'Right', 'Compared', 'Left wins', 'Right wins', 'Ties', 'Both failed', 'Missing'],
       report.pairs.map(pair => [pair.left, pair.right, pair.n, pair.leftWins, pair.rightWins, pair.ties, pair.bothFailed, pair.missing])),
