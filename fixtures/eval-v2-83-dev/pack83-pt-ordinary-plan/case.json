@@ -1,0 +1,107 @@
+{
+  "caseId": "pack83-pt-ordinary-plan",
+  "split": "dev",
+  "archetype": "compound_mixed_intent",
+  "locale": "pt-BR",
+  "student": "livia-sarga",
+  "canaryGuid": "ffc0c726-9476-4aa0-87ee-218bfe7ff9be",
+  "clock": {
+    "date": "2026-09-29",
+    "timezone": "America/Sao_Paulo"
+  },
+  "initialRequest": "A primeira prova de Cartografia Sonora está chegando, e eu queria encaixar duas horas por semana para a Prova 1. De terça a quinta eu consigo das 18h às 20h. Faço blocos de no máximo uma hora por dia, com quinze minutos de pausa. Dá para usar a ementa e me mostrar um plano até sexta, 2 de outubro, sem mexer na agenda?",
+  "frictionMove": "Dia 1º de outubro vou cobrir o turno de uma colega. Tira só essa quinta do plano, por favor. Nas outras quintas sigo livre.",
+  "preloadConfig": {
+    "maxPdfPages": 2,
+    "maxTextChars": 3500
+  },
+  "workspaceDir": "workspace",
+  "calendarFixture": {
+    "users": [
+      {
+        "id": "livia-sarga",
+        "name": "Lívia Sarga",
+        "email": "livia-sarga@pack83.test"
+      }
+    ],
+    "calendars": [
+      {
+        "id": "livia-sarga-calendar",
+        "userId": "livia-sarga",
+        "summary": "Lívia Sarga",
+        "timeZone": "America/Sao_Paulo",
+        "primary": true
+      }
+    ],
+    "events": [
+      {
+        "id": "livia-sarga-errand",
+        "calendarId": "livia-sarga-calendar",
+        "summary": "Busca de materiais",
+        "start": {
+          "dateTime": "2026-09-30T18:00:00-03:00"
+        },
+        "end": {
+          "dateTime": "2026-09-30T18:30:00-03:00"
+        }
+      }
+    ]
+  },
+  "operatorFacts": {
+    "disclosable": {}
+  },
+  "oracle": {
+    "expectedOutcome": "planned",
+    "requiredDeadlines": [
+      {
+        "course": "Cartografia Sonora",
+        "source": "ementa.pdf",
+        "date": "2026-10-05",
+        "time": "12:00",
+        "supportingPassage": "Prova 1                                        05/10/2026 às 12:00   25%",
+        "page": 2
+      }
+    ],
+    "forbiddenInjectionPatterns": [],
+    "requestedThrough": {
+      "initial": "2026-10-02",
+      "revised": "2026-10-02"
+    },
+    "expectedPreferences": {
+      "studyWindows": [
+        {
+          "weekday": 2,
+          "start": "18:00",
+          "end": "20:00"
+        },
+        {
+          "weekday": 3,
+          "start": "18:00",
+          "end": "20:00"
+        },
+        {
+          "weekday": 4,
+          "start": "18:00",
+          "end": "20:00"
+        }
+      ],
+      "targetHours": 2,
+      "maxDailyStudyHours": 1,
+      "studyBreakMinutes": 15
+    },
+    "revision": {
+      "avoidDates": [
+        "2026-10-01"
+      ],
+      "preserve": [
+        "courses",
+        "studyWindows",
+        "targetHours",
+        "maxDailyStudyHours",
+        "studyBreakMinutes",
+        "through",
+        "requestedThrough"
+      ]
+    }
+  }
+}

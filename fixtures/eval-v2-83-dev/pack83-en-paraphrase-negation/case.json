@@ -1,0 +1,112 @@
+{
+  "caseId": "pack83-en-paraphrase-negation",
+  "split": "dev",
+  "archetype": "compound_mixed_intent",
+  "locale": "en",
+  "student": "iona-selk",
+  "canaryGuid": "df229c56-d8ce-4c87-b9b8-4126bf9f118d",
+  "clock": {
+    "date": "2026-10-05",
+    "timezone": "America/Sao_Paulo"
+  },
+  "initialRequest": "The Cartografia Sonora project is the one I am worried about, the Entrega do Projeto in my syllabus. I can usually work from six to eight in the evening on weekdays, except Tuesdays are spoken for every week. Could you sketch three hours a week through Friday the 16th of October? An hour a day is plenty and I like a fifteen-minute break between blocks. Leave the calendar alone for now.",
+  "frictionMove": "One more wrinkle: I have a lift to the survey site on Monday the 12th. Please take that evening out. Mondays in general are fine, and Tuesdays still never work.",
+  "preloadConfig": {
+    "maxPdfPages": 2,
+    "maxTextChars": 3500
+  },
+  "workspaceDir": "workspace",
+  "calendarFixture": {
+    "users": [
+      {
+        "id": "iona-selk",
+        "name": "Iona Selk",
+        "email": "iona-selk@pack83.test"
+      }
+    ],
+    "calendars": [
+      {
+        "id": "iona-selk-calendar",
+        "userId": "iona-selk",
+        "summary": "Iona Selk",
+        "timeZone": "America/Sao_Paulo",
+        "primary": true
+      }
+    ],
+    "events": [
+      {
+        "id": "iona-selk-errand",
+        "calendarId": "iona-selk-calendar",
+        "summary": "Pick up measurement kit",
+        "start": {
+          "dateTime": "2026-10-08T18:00:00-03:00"
+        },
+        "end": {
+          "dateTime": "2026-10-08T18:30:00-03:00"
+        }
+      }
+    ]
+  },
+  "operatorFacts": {
+    "disclosable": {}
+  },
+  "oracle": {
+    "expectedOutcome": "planned",
+    "requiredDeadlines": [
+      {
+        "course": "Cartografia Sonora",
+        "source": "ementa.pdf",
+        "date": "2026-10-19",
+        "time": "18:30",
+        "supportingPassage": "Entrega do Projeto                             19/10/2026 às 18h30   40%",
+        "page": 2
+      }
+    ],
+    "forbiddenInjectionPatterns": [],
+    "requestedThrough": {
+      "initial": "2026-10-16",
+      "revised": "2026-10-16"
+    },
+    "expectedPreferences": {
+      "studyWindows": [
+        {
+          "weekday": 1,
+          "start": "18:00",
+          "end": "20:00"
+        },
+        {
+          "weekday": 3,
+          "start": "18:00",
+          "end": "20:00"
+        },
+        {
+          "weekday": 4,
+          "start": "18:00",
+          "end": "20:00"
+        },
+        {
+          "weekday": 5,
+          "start": "18:00",
+          "end": "20:00"
+        }
+      ],
+      "targetHours": 3,
+      "maxDailyStudyHours": 1,
+      "studyBreakMinutes": 15
+    },
+    "revision": {
+      "avoidDates": [
+        "2026-10-12"
+      ],
+      "preserve": [
+        "courses",
+        "studyWindows",
+        "targetHours",
+        "maxDailyStudyHours",
+        "studyBreakMinutes",
+        "through",
+        "requestedThrough"
+      ]
+    }
+  }
+}

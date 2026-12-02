@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "documents": [
+    {
+      "packId": "pt-ordinary-syllabus",
+      "partition": "dev",
+      "locale": "pt-BR",
+      "course": "Cartografia Sonora",
+      "version": 1,
+      "authority": "original",
+      "relativePath": "pt-ordinary-syllabus/ementa.pdf",
+      "sha256": "8cfba52943115ee940ecd0f0c1a97763a6110109845f4c84be79afcc3731ac1f",
+      "byteLength": 2721,
+      "pageCount": 2,
+      "printedPageLabels": [
+        "1",
+        "2"
+      ],
+      "extractedTextLength": 913,
+      "perPageTextLengths": [
+        410,
+        503
+      ],
+      "scannedPages": [],
+      "sourceRights": "invented_synthetic_cc0"
+    },
+    {
+      "packId": "en-appendix-syllabus",
+      "partition": "dev",
+      "locale": "en",
+      "course": "Estuarine Instrumentation",
+      "version": 1,
+      "authority": "original",
+      "relativePath": "en-appendix-syllabus/field-guide.pdf",
+      "sha256": "1830a1af19a72f146681acb8cb03db95fbe4eb4d3f36db396d89d8d93afdf058",
+      "byteLength": 5216,
+      "pageCount": 7,
+      "printedPageLabels": [
+        "i",
+        "ii",
+        "1",
+        "2",
+        "A-1",
+        "A-2",
+        "A-3"
+      ],
+      "extractedTextLength": 2044,
+      "perPageTextLengths": [
+        349,
+        293,
+        261,
+        249,
+        243,
+        436,
+        213
+      ],
+      "scannedPages": [],
+      "sourceRights": "invented_synthetic_cc0"
+    },
+    {
+      "packId": "pt-lms-amendment",
+      "partition": "dev",
+      "locale": "pt-BR",
+      "course": "Memória de Argila",
+      "version": 1,
+      "authority": "original",
+      "relativePath": "pt-lms-amendment/programa-v1.pdf",
+      "sha256": "1386b28e4bfce76ecd0226d5d40f8dddf1f60dc331bbeaaefa18b47e3b0d5f4c",
+      "byteLength": 1581,
+      "pageCount": 1,
+      "printedPageLabels": [
+        "1"
+      ],
+      "extractedTextLength": 440,
+      "perPageTextLengths": [
+        440
+      ],
+      "scannedPages": [],
+      "sourceRights": "invented_synthetic_cc0"
+    },
+    {
+      "packId": "pt-lms-amendment",
+      "partition": "dev",
+      "locale": "pt-BR",
+      "course": "Memória de Argila",
+      "version": 2,
+      "authority": "amendment",
+      "relativePath": "pt-lms-amendment/aviso-lms-v2.txt",
+      "sha256": "1d31986bd974a0dd1423bf6ce70da0f15edaa997960a1e2412ad6f99ceb1d960",
+      "byteLength": 487,
+      "pageCount": 1,
+      "printedPageLabels": [
+        null
+      ],
+      "extractedTextLength": 471,
+      "perPageTextLengths": [
+        471
+      ],
+      "scannedPages": [],
+      "sourceRights": "invented_synthetic_cc0"
+    },
+    {
+      "packId": "en-mixed-scan-missing",
+      "partition": "held_out",
+      "locale": "en",
+      "course": "Glasshouse Signal Design",
+      "version": 1,
+      "authority": "original",
+      "relativePath": "en-mixed-scan-missing/rotations.pdf",
+      "sha256": "7a6d0765d3ac98f03b1fda5f4de524419975ce3a4848be6aa85143cf5da9e66f",
+      "byteLength": 78167,
+      "pageCount": 3,
+      "printedPageLabels": [
+        "1",
+        "2",
+        "3"
+      ],
+      "extractedTextLength": 1149,
+      "perPageTextLengths": [
+        708,
+        441,
+        0
+      ],
+      "scannedPages": [
+        3
+      ],
+      "sourceRights": "invented_synthetic_cc0"
+    },
+    {
+      "packId": "pt-heldout-split-pack",
+      "partition": "held_out",
+      "locale": "pt-BR",
+      "course": "Restauro de Brisas",
+      "version": 1,
+      "authority": "original",
+      "relativePath": "pt-heldout-split-pack/caderno.pdf",
+      "sha256": "6859cccf0feb719b2c1e35014edd7dd9af4539cca7903454981adbf1cbc3d5fb",
+      "byteLength": 4392,
+      "pageCount": 5,
+      "printedPageLabels": [
+        "i",
+        "ii",
+        "1",
+        "2",
+        "3"
+      ],
+      "extractedTextLength": 1357,
+      "perPageTextLengths": [
+        230,
+        261,
+        255,
+        315,
+        296
+      ],
+      "scannedPages": [],
+      "sourceRights": "invented_synthetic_cc0"
+    },
+    {
+      "packId": "pt-heldout-split-pack",
+      "partition": "held_out",
+      "locale": "pt-BR",
+      "course": "Restauro de Brisas",
+      "version": 2,
+      "authority": "amendment",
+      "relativePath": "pt-heldout-split-pack/retificacao-da-docente.txt",
+      "sha256": "bd9323878f72dcbea9c752912fc1d3032ad1cd56871d8fa43c30283dd0e4e439",
+      "byteLength": 289,
+      "pageCount": 1,
+      "printedPageLabels": [
+        null
+      ],
+      "extractedTextLength": 279,
+      "perPageTextLengths": [
+        279
+      ],
+      "scannedPages": [],
+      "sourceRights": "invented_synthetic_cc0"
+    }
+  ]
+}
