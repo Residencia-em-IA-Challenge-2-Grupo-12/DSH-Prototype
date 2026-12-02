@@ -64,3 +64,70 @@ A negative case is a false positive when any of its five raw fields is non-null.
 | `gpt6_luna_text` | 8,398 | 1,074 | — | — | — | — |
 
 Latency covers each evaluation after fixture preparation. Usage totals cover ten observations per numeric cell. The runner recorded input and output token counts for Luna. Cost per grounded deadline is undefined when an arm grounded zero deadlines. These counts describe one run on the ten synthetic documents.
+
+
+---
+
+## Stage 3.4: Fixed Text-Only Clairic & OpenRouter Extractions Sweep
+
+Stage 3.4 ran on 2026-12-01 at `8ee5e7c5f1cc6fa8cb6c9ac45fa282eccaec7d17` on the same ten Poppler texts (`corpus.py`). It removes `evidence_quote` (relying on native `span`s where returned), passes `"source_only": false` and neutral bilingual instructions on Clairic (bypassing the `printed_temporal` regex trigger that forced literal-substring mode and English-only date parsing in Stage 3.3), compares separate `due_date` + `due_time` vs a `due_datetime` ablation, and evaluates seven OpenRouter `/api/alpha/extractions` text models.
+
+### Smoke gate and spend
+
+- **Smoke gate (`v2-smoke/`):** 3 cases × 13 V2 arms = **39/39** scored (`HTTP 200`, `0` errors, `0` budget skips, `0/39` truncated), settled **$0.003884962** against a `$0.02` cap.
+- **Full matrix (`v2-live-8ee5e7c/`):** 10 cases × 13 V2 arms = **130/130** scored (`0` errors, `0` budget skips, `0/130` truncated), settled **$0.013129068** against a `$0.05` cap.
+- **Combined Stage 3.4 spend:** **$0.017014030** across `169/169` settled calls. Source artifacts are `report.json` and `spend-ledger.json` in `v2-smoke/` and `v2-live-8ee5e7c/` under the Issue 84 artifact directory.
+
+### Root cause fixed in Clairic text-only (`source_only: false`)
+
+In Stage 3.3, field instructions containing `"explicit"` and `"printed"` matched `printed_temporal.explicit_fields()` on Cloudflare's server (`clairic_runtime/printed_temporal.py`), silently rewriting `due_date` and `due_time` into `source_only: true` text fields with an English-only normalizer (`invalid_printed_temporal` + `truncated: true`). Passing `"source_only": false` and clean instructions routes `date`, `time`, and `datetime` to Clairic's trained temporal readout head in one shared pass:
+
+- `truncated` dropped from `8/10` (`clairic_flash_text`) and `4/10` (`clairic_27b_text`) to **`0/10`** across all four V2 Clairic arms, with zero `invalid_printed_temporal` failures.
+- Raw `due_date` jumped from `0/6` (Flash) and `2/6` (27B) to **`6/6`** on both `clairic_flash_text_v2` and `clairic_27b_text_v2` (including all three Portuguese syllabi).
+- `deadline_exact` jumped from `0/6` to **`4/6`** (`clairic_flash_text_v2`) and **`5/6`** (`clairic_27b_text_v2`), both reaching **`4/6`** `all_fields_exact`.
+- However, both Clairic models still falsified deadlines on **3/4 (75%)** negative documents (the hackathon RSVP, library receipt, and municipal event flyer, abstaining only on the TBA syllabus), while `course_name` (`4/4` null) and `assessment_name` (`3/4` Flash, `4/4` 27B null) mostly abstained once `evidence_quote` was dropped.
+
+### Accuracy, abstention, and schema ablation on the ten Poppler texts
+
+For comparison, Stage 3.3 text baselines on the same 10 texts scored: `poppler_rules` (`1/6` grounded, `0/6` strict, `75%` neg case FPR, `$0`) and `gpt6_luna_text` (`6/6` raw `due_date` & `due_time`, `4/6` strict quote-grounded, `0/4` (`0%`) neg FPR, `2,865.39 ms` p50, `$0.0014059`).
+
+| Arm | Schema | `due_date` / `dt` | `due_time` | `deadline_exact` | `all_fields_exact` | Date-only behavior (`pt-ementa-sem-hora-2p`) | Neg deadline FPR | Neg any-field FPR |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| `clairic_flash_text_v2` | `typed_date_time` | 6/6 | 4/6 | 4/6 | 4/6 | `due_time: null` (`p_null >= 0.5`) | 3/4 (75%) | 3/4 (75%) |
+| `clairic_27b_text_v2` | `typed_date_time` | 6/6 | 5/6 | 5/6 | 4/6 | `due_time: null` (`p_null >= 0.5`) | 3/4 (75%) | 3/4 (75%) |
+| `clairic_flash_text_dt` | `typed_datetime` | 2/6 strict (6/6 prefix) | — | 2/6 | 2/6 | Fabricated `T15:00:00` (`1/1`) | 3/4 (75%) | 3/4 (75%) |
+| `clairic_27b_text_dt` | `typed_datetime` | 4/6 strict (6/6 prefix) | — | 4/6 | 2/6 | Fabricated `T05:00:00` (`1/1`) | 3/4 (75%) | 3/4 (75%) |
+| `liquid_d12_text` | `liquid_date_text_time` | 4/6 | 3/6 24h · 6/6 printed | 4/6 | 3/6 | `due_time: null` (`p_null >= 0.5`) | 2/4 (50%) | 2/4 (50%) |
+| `liquid_d12_ultra_text` | `liquid_date_text_time` | **6/6** | 3/6 24h · **6/6** printed | **6/6** | **6/6** | `due_time: null` (`p_null >= 0.5`) | **0/4 (0%)** | **0/4 (0%)** |
+| `schematron_small_text` | `typed_date_time` | 2/6 | 4/6 | 2/6 | 0/6 | `due_time: "22:00"` (`0/1` null) | 4/4 (100%) | 4/4 (100%) |
+| `schematron_turbo_text` | `typed_date_time` | 2/6 | 3/6 | 2/6 | 0/6 | `due_time: "22:00:00"` (`0/1` null) | 3/4 (75%) | 4/4 (100%) |
+| `schematron_small_text_dt` | `typed_datetime` | 0/6 strict (`1/6` `Z`) | — | 0/6 | 0/6 | Year `1512-06-30T00:00:00Z` | 4/4 (100%) | 4/4 (100%) |
+| `schematron_turbo_text_dt` | `typed_datetime` | 0/6 strict (`1/6` `Z`) | — | 0/6 | 0/6 | Year `2212-10-15T00:00:00Z` | 4/4 (100%) | 4/4 (100%) |
+| `pplx_decider_text` | `text_span` | — (6/6 op. quote) | — | **6/6** | **6/6** | Exact span (`15 de dezembro de 2026`) | **0/4 (0%)** | **0/4 (0%)** |
+| `pplx_decider_flash_text` | `text_span` | — (4/6 op. quote) | — | 4/6 | 4/6 | Exact span (`15 de dezembro de 2026`) | 3/4 (75%) | 4/4 (100%) |
+| `scaledown_extract_text` | `text_span` | — (6/6 op. quote) | — | **6/6** | **6/6** | Exact span (`15 de dezembro de 2026`) | 1/4 (25%) | 1/4 (25%) |
+
+**Key schema & model findings:**
+
+1. **`liquid/d1.2-ultra` was the strongest typed extractor overall:** Scored **6/6** `due_date`, **6/6** `all_fields_exact`, **0/4 (0%)** negative FPR (all negative `p_null >= 0.833`), exact character spans for `assessment_name` (`6/6`), `due_date` (`6/6`), and timed `due_time` (`5/5` timed + `1/1` literal null), `544.33 ms` p50 latency, and `$0.000226968` total cost (`~6.2×` cheaper and `~5.3×` faster than `gpt6_luna_text`). Note: OpenRouter's `liquid/d1.2-ultra` rejects `time` and `datetime` field types, so `due_time` was requested as `text` (returning localized verbatim spans such as `"23:59"`, `"6:30 PM"`, `"18h30"`, `"19h00"`, `"14:30"`, and `null`).
+2. **`perplexity/pplx-decider-v1.3:free` aced span extraction at $0:** Scored **6/6** `all_fields_exact` (exact Unicode spans for all three fields on all six positives, including the wrapped `04/12/2026 às\n19h00`), **0/4 (0%)** negative FPR, `1` pass per document (`10` total), and `472.15 ms` p50, though it returns raw passage strings rather than normalized ISO dates/times and relies on `:free` tier pricing.
+3. **`due_datetime` hurt every model that supported it:** Packing date and time into `datetime` lowered accuracy (`clairic-flash` `4/6 → 2/6`, `clairic-27b` `5/6 → 4/6` deadline / `4/6 → 2/6` all-fields), caused both Clairic models to fabricate clock times on the date-only Portuguese syllabus (`15:00:00` and `05:00:00`), and caused Schematron to emit ungrounded `Z` / `-05:00` / `-07:00` / `-03:00` offsets alongside year corruptions (`0/6` strict). Separate `due_date` + `due_time` (even at identical `1` typed pass cost in Clairic) is strictly preferable.
+4. **Schematron v2 and ScaleDown caveats:** `schematron-v2-small` and `turbo` suffered frequent year corruptions (`2641`, `1112`, `1512`, `0412`) and `75%–100%` negative FPR (`0/6` `all_fields_exact`). `scaledown/extract` reached `6/6` on `text_span`, but averaged `11.96 s` (`8.20 s` p50) and returned the literal string `"null"` instead of JSON `null` on `neg-pt-ementa-sem-prazos`.
+
+### Completion, latency, and usage (Stage 3.4)
+
+| Arm | `served_models` | Scored / Err / Trunc | p50 (ms) | Mean (ms) | Input / Output tokens | `passes` | Cost (USD) | `cost_per_deadline_exact_usd` |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `clairic_flash_text_v2` | `clairic-flash` | 10/10 · 0 · 0/10 | 600.10 | 654.47 | 17,486 / 141 | 86 | $0.0017486 | $0.00043715 |
+| `clairic_27b_text_v2` | `clairic-27b` | 10/10 · 0 · 0/10 | 1,039.23 | 2,632.21 | 17,186 / 117 | 63 | $0.00412464 | $0.000824928 |
+| `clairic_flash_text_dt` | `clairic-flash` | 10/10 · 0 · 0/10 | 614.68 | 635.75 | 16,786 / 141 | 86 | $0.0016786 | $0.0008393 |
+| `clairic_27b_text_dt` | `clairic-27b` | 10/10 · 0 · 0/10 | 1,305.92 | 7,867.31 | 16,786 / 117 | 63 | $0.00402864 | $0.00100716 |
+| `liquid_d12_text` | `liquid/d1.2-20261116` | 10/10 · 0 · 0/10 | 509.28 | 527.88 | 5,404 / 0 | — | $0.00010808 | $0.00002702 |
+| `liquid_d12_ultra_text` | `liquid/d1.2-ultra-20261116` | 10/10 · 0 · 0/10 | 544.33 | 541.12 | 5,404 / 0 | — | $0.000226968 | $0.000037828 |
+| `schematron_small_text` | `inference-net/schematron-v2-small-20260902` | 10/10 · 0 · 0/10 | 811.91 | 732.42 | 3,194 / 572 | — | $0.00029126 | $0.00014563 |
+| `schematron_turbo_text` | `inference-net/schematron-v2-turbo-20260902` | 10/10 · 0 · 0/10 | 660.66 | 740.68 | 3,313 / 635 | — | $0.00019464 | $0.00009732 |
+| `schematron_small_text_dt` | `inference-net/schematron-v2-small-20260902` | 10/10 · 0 · 0/10 | 604.88 | 619.91 | 3,194 / 556 | — | $0.00028758 | — |
+| `schematron_turbo_text_dt` | `inference-net/schematron-v2-turbo-20260902` | 10/10 · 0 · 0/10 | 648.08 | 665.55 | 3,313 / 629 | — | $0.00019374 | — |
+| `pplx_decider_text` | `perplexity/pplx-decider-v1.3-20261112` | 10/10 · 0 · 0/10 | 472.15 | 473.69 | 4,878 / 30 | 10 | $0 | $0 |
+| `pplx_decider_flash_text` | `perplexity/pplx-decider-flash-v1.3-20261112` | 10/10 · 0 · 0/10 | 356.90 | 435.27 | 4,878 / 30 | 10 | $0 | $0 |
+| `scaledown_extract_text` | `scaledown/extract-20260928` | 10/10 · 0 · 0/10 | 8,203.08 | 11,962.75 | 6,158 / 0 | — | $0.00024632 | $0.000041053 |
