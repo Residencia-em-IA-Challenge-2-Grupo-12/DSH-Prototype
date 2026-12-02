@@ -9,6 +9,10 @@ export const coldStartStudents = Object.freeze({
 });
 
 const date = z.iso.date();
+export const requestedThroughByStageSchema = z.strictObject({ initial: date, revised: date });
+const requestedThrough = date.optional().describe(
+  'Inclusive end date the student requested for this plan, if stated. Set it even when it equals through. For a relative duration, count its start date as day one.',
+);
 const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
 const citation = z.strictObject({
   path:z.string().min(1).max(180),
@@ -31,13 +35,14 @@ const neutralPlanningContextSchema = z.strictObject({
   targetHours:z.number().int().min(1).max(20).describe('Weekly target study hours per week (not total hours across multiple weeks).'),
   maxDailyStudyHours:z.number().int().min(1).max(8).describe('Maximum one-hour study blocks per day.'),
   studyBreakMinutes:z.number().int().min(0).max(120).describe('Break duration in minutes between consecutive study blocks on the same day.'),
-  through:date.describe('Inclusive final date of these preferences. Respect an explicit end date. For a relative duration, count its start date as day one.'),
+  through:date.describe('Inclusive final date of the approved availability and preferences.'),
+  requestedThrough,
   assumption:z.string().trim().min(1).max(600).describe('Concise summary of key assumptions (strictly under 600 characters).'),
 });
 
 export const planningContextSchema = neutralPlanningContextSchema.extend({
   courses: neutralPlanningContextSchema.shape.courses.describe('Study targets the operator wants time allocated to. Each entry can receive study blocks and cap the planning horizon. Keep optional clinics and other context-only milestones in the explanation.'),
-  through: date.describe('Inclusive final date of these preferences. Respect an explicit end date. For a relative duration, count its start date as day one. In this simulation, two weeks starting November 2, 2026 end on November 15, 2026.'),
+  through: date.describe('Inclusive final date of the approved availability and preferences. This can extend beyond the requested plan.'),
 });
 
 export function planningContextSchemaFor(profile = 'v1') {
@@ -107,6 +112,9 @@ export async function validatePlanningContext(value, readSource, today, { disclo
   if (schemaProfile === 'eval-v2' && !disclosedSources) throw new Error('Eval v2 requires disclosed citation sources');
   const record = planningContextSchemaFor(schemaProfile).parse(value);
   if (record.through < today) throw new Error('The proposed preference scope has expired');
+  if (record.requestedThrough !== undefined && record.requestedThrough < today) {
+    throw new Error('The requested plan end date is before the planning date');
+  }
   const names = new Set(record.courses.map(course=>course.name.toLowerCase()));
   if (names.size !== record.courses.length) throw new Error('Each course must be listed once');
   for (const course of record.courses) {
@@ -121,6 +129,7 @@ export function plannerProfileFromRecord(student, record, today, {
   if (!record || record.through < today) throw new Error('Review the planning context before generating a proposal');
   return {
     student, timezone, availabilityThrough:record.through,
+    ...(record.requestedThrough !== undefined ? { requestedThrough: record.requestedThrough } : {}),
     studyWindows:record.studyWindows, targetHours:record.targetHours,
     maxDailyStudyHours:record.maxDailyStudyHours, studyBreakMinutes:record.studyBreakMinutes,
     courses:record.courses.map(course=>({

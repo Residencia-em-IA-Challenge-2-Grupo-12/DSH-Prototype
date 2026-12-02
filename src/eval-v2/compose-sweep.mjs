@@ -3,14 +3,24 @@ import { createClaimedCalendar } from '../foundation/claimed-calendar.mjs';
 import { authorizeSyntheticCalendar } from '../foundation/synthetic-calendar-auth.mjs';
 import { EVAL_CALENDAR_ORIGIN } from '../foundation/eval-transport.mjs';
 
-export async function runComposeSweep({ cells, project, redirectUri, startCalendar, executeCell }) {
+export async function runComposeSweep({ cells, project, redirectUri, startCalendar, executeCell, onResult, onFailure }) {
   const results = [];
   for (const [index, cell] of cells.entries()) {
-    const run = await startCalendar({ project, fixture: cell.bundle.calendarFixture, redirectUri });
+    let phase = 'calendar_start';
     try {
-      results.push(await executeCell({ cell, index, run: { id: run.id, origin: run.origin, client: run.client } }));
-    } finally {
-      await run.close();
+      const run = await startCalendar({ project, fixture: cell.bundle.calendarFixture, redirectUri });
+      try {
+        phase = 'cell_execution';
+        const result = await executeCell({ cell, index, run: { id: run.id, origin: run.origin, client: run.client } });
+        results.push(result);
+        await onResult?.(result);
+        phase = 'calendar_retirement';
+      } finally {
+        await run.close();
+      }
+    } catch (error) {
+      onFailure?.({ index, phase });
+      throw error;
     }
   }
   return results;

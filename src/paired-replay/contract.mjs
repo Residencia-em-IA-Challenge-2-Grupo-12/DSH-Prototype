@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { requestedThroughByStageSchema } from '../cold-start-context.mjs';
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const sourcePath = z.string().max(180).regex(/^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*$/);
@@ -19,8 +20,10 @@ export const inputSchema = z.strictObject({
   expect: z.strictObject({
     deadline: z.strictObject({ course: text, at: timestamp, source: sourcePath }),
     avoidDates: z.array(date).max(112),
+    requestedThrough: requestedThroughByStageSchema.optional(),
   }),
-});
+}).refine(value => Object.values(value.expect.requestedThrough ?? {}).every(end => end >= value.clock.date),
+  'Requested end dates must be on or after the planning clock');
 
 const citation = z.strictObject({ path: sourcePath, quote: text, page: z.number().int().positive().optional() });
 const action = z.discriminatedUnion('kind', [
@@ -37,7 +40,7 @@ const timeline = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('question'), id, groupId: id.optional(), text, choices: z.array(text) }),
   z.strictObject({ kind: z.literal('answer'), questionId: id, text }),
   z.strictObject({ kind: z.literal('advice'), text, sources: z.array(citation) }),
-  z.strictObject({ kind: z.literal('context_review'), revisionId: id }),
+  z.strictObject({ kind: z.literal('context_review'), revisionId: id, through: date.optional(), requestedThrough: date.optional() }),
   z.strictObject({ kind: z.literal('proposal'), revisionId: id, replaces: id.nullable(),
     sources: z.array(z.strictObject({ course: text, deadline: timestamp, citation })), assumptions: z.array(text),
     sections: z.strictObject({ near: z.array(action), future: z.array(action) }) }),
@@ -60,7 +63,7 @@ export const resultSchema = z.strictObject({
     z.strictObject({ availability: z.literal('available'), inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative() }),
   ]),
   timeline: z.array(timeline),
-  checks: z.array(z.strictObject({ id, outcome: z.enum(['pass', 'fail', 'not_observed']), detail: text })),
+  checks: z.array(z.strictObject({ id, outcome: z.enum(['pass', 'fail', 'not_observed']), detail: text, reason: id.optional() })),
   retirement: z.enum(['verified', 'blocked', 'not_observed']),
 });
 

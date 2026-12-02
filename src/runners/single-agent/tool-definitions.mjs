@@ -41,7 +41,7 @@ const BRIDGE_TOOL_SCHEMAS = {
     schema: z.strictObject({ record: planningContextSchema }),
   },
   draft_study_plan: {
-    description: 'Create or revise a reviewable study proposal in one-hour blocks using operator-confirmed inputs. Pass weeks (e.g. 2) and optional avoidDates/preferredPeriod/focusCourse; leave weekly target hours to the confirmed record. Does not write to the calendar.',
+    description: 'Create or revise a reviewable study proposal in one-hour blocks using operator-confirmed inputs. When the confirmed record gives a requestedThrough date, the planner uses that date; omit weeks. Otherwise pass the requested week count when known. Optional inputs include avoidDates, preferredPeriod, and focusCourse. Does not write to the calendar.',
     schema: z.strictObject({
       weeks: z.number().int().min(1).max(16).optional(),
       avoidDates: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).max(112).optional(),
@@ -150,6 +150,9 @@ export function buildSystemPrompt({ student, clock, locale, schemaProfile = 'v1'
       'Ask only about material missing or conflicting decisions using ask_user_question. Study blocks are always 1 hour each (so N sessions/day corresponds to maxDailyStudyHours: N). Once sources and operator inputs determine a feasible plan, submit those normalized inputs directly via propose_planning_context (weekdays are 0=Sunday through 6=Saturday; use the exact course title for courses[].name without task suffixes; keep assumption concise and under 600 characters; its review is the confirmation step — skip extra yes/no questions about resolved facts).',
       'Wait for separate operator confirmation of the pending planning context before calling draft_study_plan. When the operator requests a correction (such as removing a weekday or changing availability/deadlines), reuse confirmed inputs for unchanged fields, submit the updated record via propose_planning_context for review, and wait for confirmation before drafting.',
     ]),
+    ...(schemaProfile === 'v1' ? [
+      'When the student asks for a plan through a date or for a specific duration, record its inclusive end as requestedThrough, even if it matches the availability end (through). On correction, change only the dates the student changes.',
+    ] : []),
     'Never attempt to write to the calendar directly; calendar approval happens through separate trusted controls.',
   ].join(' ');
 }

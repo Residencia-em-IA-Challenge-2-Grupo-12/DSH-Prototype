@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   actionSchema, completionUsage, EVAL_ARM_LIMITS, EVAL_LIMITS, EVAL_TOOL_METHODS, estimatedInputTokens,
-  parseActionJson,
+  parseActionJson, parseEvalLookup,
 } from '../runners/single-agent/eval-session.mjs';
 import { normalizeContent } from '../runners/single-agent/agent-loop.mjs';
 
@@ -11,6 +11,7 @@ export function createArmMeter(arm) {
   const limits = EVAL_ARM_LIMITS[arm];
   const turns = [];
   const spend = [];
+  const lookups = [];
   let violation;
   let unchecked = false;
   let active;
@@ -21,8 +22,14 @@ export function createArmMeter(arm) {
     violation ??= code;
     throw Object.assign(new Error('Evaluator arm budget was violated'), { code });
   }
-  function expect(method, args, directed = false) {
-    allowed.push({ method, args, directed });
+  function expect(method, args, directed = false, lookup) {
+    allowed.push({ method, args, directed, lookup });
+  }
+  function lookupAttempt(args, validation = 'pending_bridge') {
+    const entry = { turn: turns.length, completion: active.completions,
+      path: args?.path, pageStart: args?.pageStart, pageEnd: args?.pageEnd, validation };
+    lookups.push(entry);
+    return entry;
   }
   function parse(raw) {
     try { return JSON.parse(raw); }
@@ -72,8 +79,25 @@ export function createArmMeter(arm) {
       const lookup = arm === 'C1' && (raw?.action === 'needs_lookup' ||
         (!raw && /"action"\s*:\s*"needs_lookup"/.test(content)));
       const natives = calls == null ? 0 : Array.isArray(calls) ? calls.length : 1;
+      let selection;
+      let attempt;
+      if (lookup) {
+        if (raw) {
+          const { action: _action, ...args } = raw;
+          selection = args;
+        }
+        attempt = lookupAttempt(selection);
+      }
+      const nativeReads = Array.isArray(calls) ? calls.map(call => {
+        if (call?.function?.name !== 'read_synthetic_file') return null;
+        const args = parse(call.function.arguments);
+        return lookupAttempt(args, args && typeof args === 'object' && !Array.isArray(args) ? 'pending_bridge' : 'invalid_arguments');
+      }) : [];
       active.toolAttempts += natives + (lookup ? 1 : 0);
-      if (active.toolAttempts > limits.toolAttempts || (natives && !advertised)) reject('server_tool_limit');
+      if (active.toolAttempts > limits.toolAttempts || (natives && !advertised)) {
+        for (const entry of [attempt, ...nativeReads].filter(Boolean)) entry.validation = 'budget_rejected';
+        reject('server_tool_limit');
+      }
       let usage;
       try { usage = completionUsage(response?.usage); }
       catch { reject('server_missing_token_usage'); }
@@ -85,16 +109,16 @@ export function createArmMeter(arm) {
       }
       if (natives) {
         if (!Array.isArray(calls)) return;
-        for (const call of calls) {
+        for (const [index, call] of calls.entries()) {
           const args = parse(call?.function?.arguments);
           const method = call?.function?.name;
           if (EVAL_TOOL_METHODS.includes(method) && args && typeof args === 'object' && !Array.isArray(args)) {
-            expect(method, args, true);
+            expect(method, args, true, nativeReads[index]);
           }
         }
-      } else if (lookup && raw) {
-        const { action: _action, ...args } = raw;
-        expect('read_synthetic_file', args, true);
+      } else if (lookup) {
+        try { expect('read_synthetic_file', parseEvalLookup(selection), true, attempt); }
+        catch { attempt.validation = 'invalid_arguments'; }
       } else if (!lookup) {
         const action = actionSchema.safeParse(raw);
         if (!action.success) return;
@@ -114,12 +138,13 @@ export function createArmMeter(arm) {
       if (index < 0) reject('server_unexpected_bridge_call');
       const [entry] = allowed.splice(index, 1);
       if (entry.directed && ++active.directedBridgeCalls > limits.toolAttempts) reject('server_tool_limit');
+      return entry.lookup;
     },
     compare(reported) {
       const fields = ['completions', 'toolAttempts', 'inputTokens', 'generatedTokens'];
       const agrees = turns.length === reported.length && turns.every((turn, index) =>
         fields.every(field => turn[field] === reported[index][field]));
-      return { turns, spend, violation, failure: violation ?? (agrees ? null : 'server_budget_disagreement') };
+      return { turns, spend, lookups, violation, failure: violation ?? (agrees ? null : 'server_budget_disagreement') };
     },
   };
 }

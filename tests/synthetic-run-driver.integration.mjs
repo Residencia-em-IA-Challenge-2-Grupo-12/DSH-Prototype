@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {execFile,spawn,spawnSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {promisify} from 'node:util';
-import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
+import {mkdir,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {createHash,randomUUID} from 'node:crypto';
-import {tmpdir} from 'node:os';
+import {makeSocketTempDirectory,managedBrokerSocket} from './socket-temp-directory.mjs';
 import {join} from 'node:path';
 import {ROOT,loadState,withSyntheticRuntime} from '../src/core.mjs';
 import {createExclusiveRunManager} from '../src/foundation/exclusive-run-manager.mjs';
@@ -15,7 +15,7 @@ const repeats=Number(process.env.STUDY_MANAGED_REPEATS||1);
 if(!Number.isInteger(repeats)||repeats<1||repeats>10)throw new Error('STUDY_MANAGED_REPEATS must be between 1 and 10');
 for(const student of ['ana','bruno'])for(let repetition=1;repetition<=repeats;repetition++)test(`trusted lifecycle: ${student} run ${repetition} archives before verified retirement`,
   {skip:process.env.STUDY_DOCKER_TEST!=='1',timeout:120000},async()=>{
-  const root=await mkdtemp(join(tmpdir(),'study-managed-run-')),testId=randomUUID(),gatewayName=`study-test-gateway-${testId}`,gatewayNetwork=`study-test-gateway-net-${testId}`;
+  const root=await makeSocketTempDirectory('study-managed-run-', managedBrokerSocket),testId=randomUUID(),gatewayName=`study-test-gateway-${testId}`,gatewayNetwork=`study-test-gateway-net-${testId}`;
   let manager,driver,run;const exec=promisify(execFile),imageTag=process.env.STUDY_DSH_IMAGE||'study-dsh-agent:synthetic';
   const docker=async(...args)=>(await exec('docker',args,{timeout:20000,maxBuffer:64000})).stdout.trim();
   try {
@@ -74,7 +74,7 @@ for(const student of ['ana','bruno'])for(let repetition=1;repetition<=repeats;re
 
 test('managed retirement records an unavailable simulator rather than an empty calendar',
   {skip:process.env.STUDY_DOCKER_TEST!=='1',timeout:120000},async()=>{
-  const root=await mkdtemp(join(tmpdir(),'study-managed-unavailable-')),testId=randomUUID(),gatewayName=`study-test-gateway-${testId}`,gatewayNetwork=`study-test-gateway-net-${testId}`;
+  const root=await makeSocketTempDirectory('study-managed-unavailable-', managedBrokerSocket),testId=randomUUID(),gatewayName=`study-test-gateway-${testId}`,gatewayNetwork=`study-test-gateway-net-${testId}`;
   const exec=promisify(execFile),docker=async(...args)=>(await exec('docker',args,{timeout:20000,maxBuffer:64000})).stdout.trim();
   let manager,driver,run;
   try {
@@ -108,7 +108,7 @@ test('managed retirement records an unavailable simulator rather than an empty c
 
 test('managed agent refuses a turn when its policy plugin fails to activate',
   {skip:process.env.STUDY_DOCKER_TEST!=='1'||!process.env.STUDY_BAD_DSH_IMAGE,timeout:120000},async()=>{
-  const root=await mkdtemp(join(tmpdir(),'study-managed-policy-')),testId=randomUUID(),gatewayName=`study-test-gateway-${testId}`,gatewayNetwork=`study-test-gateway-net-${testId}`;
+  const root=await makeSocketTempDirectory('study-managed-policy-', managedBrokerSocket),testId=randomUUID(),gatewayName=`study-test-gateway-${testId}`,gatewayNetwork=`study-test-gateway-net-${testId}`;
   const exec=promisify(execFile),docker=async(...args)=>(await exec('docker',args,{timeout:20000,maxBuffer:64000})).stdout.trim();
   let manager,driver,run;
   try {
@@ -142,7 +142,7 @@ test('managed agent refuses a turn when its policy plugin fails to activate',
 
 test('a crashed controller preserves an uncertain write and retires before replacement',
   {skip:process.env.STUDY_DOCKER_TEST!=='1',timeout:120000},async()=>{
-  const root=await mkdtemp(join(tmpdir(),'study-managed-crash-')),testId=randomUUID(),gatewayName=`study-test-gateway-${testId}`,gatewayNetwork=`study-test-gateway-net-${testId}`;
+  const root=await makeSocketTempDirectory('study-managed-crash-', managedBrokerSocket),testId=randomUUID(),gatewayName=`study-test-gateway-${testId}`,gatewayNetwork=`study-test-gateway-net-${testId}`;
   const exec=promisify(execFile),docker=async(...args)=>(await exec('docker',args,{timeout:20000,maxBuffer:64000})).stdout.trim();
   let child,childExit,manager,runId,replacement,diagnostic='';
   try {

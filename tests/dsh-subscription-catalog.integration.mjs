@@ -1,16 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
+import {readFile,writeFile,rm} from 'node:fs/promises';
 import {join,isAbsolute} from 'node:path';
-import {tmpdir} from 'node:os';
+import {makeSocketTempDirectory} from './socket-temp-directory.mjs';
 import {ROOT} from '../src/core.mjs';
 import {startStudyBroker} from '../src/foundation/study-broker.mjs';
 
 test('the actual subscription plugin is restricted to the eight study tools without a model call',{timeout:20000},async()=>{
   const entry=process.env.STUDY_SUBSCRIPTIONS_ENTRY;
   assert(entry&&isAbsolute(entry),'Set STUDY_SUBSCRIPTIONS_ENTRY to the installed plugin public entrypoint');
-  const directory=await mkdtemp(join(tmpdir(),'study-subcatalog-'));
+  const directory=await makeSocketTempDirectory('study-subcatalog-', 'agent.sock');
   const file=join(directory,'catalog.json'),socketPath=join(directory,'agent.sock'),patch=join(directory,'audit.patch.yml');
   const broker=await startStudyBroker({socketPath,boundary:{call(){throw Error('Catalog probe does not perform calendar operations');}}});
   await writeFile(patch,`- insert:\n    - id: llm-subscriptions\n      name: ${JSON.stringify(entry)}\n      config:\n        providers: [codex]\n        pool:\n          enabled: false\n    - id: study-subscription-catalog-audit\n      name: ${JSON.stringify(join(ROOT,'tests/fixtures/dsh-subscription-catalog-audit.mjs'))}\n`);

@@ -17,9 +17,11 @@ export function proposalAdditions(proposal) {
   return [...proposal.sections.near, ...proposal.sections.future].filter(action => action.kind === 'add');
 }
 
-export function validateSchedule(proposal, events, manifest, reviewed, { allowShortfall = false } = {}) {
+export function validateSchedule(proposal, events, manifest, reviewed, { allowShortfall = false, requiredThrough } = {}) {
   const blocks = proposalAdditions(proposal);
   const { date, timezone } = manifest.clock;
+  const through = reviewed?.requestedThrough && reviewed.requestedThrough < reviewed.through
+    ? reviewed.requestedThrough : reviewed?.through;
   const deadlines = new Map(proposal.sources.map(source => [source.course, Date.parse(source.deadline)]));
   const busy = events.filter(event => event.status !== 'cancelled' && event.transparency !== 'transparent').map(event => ({
     start: event.start.dateTime || event.start.date + 'T00:00:00-03:00',
@@ -43,7 +45,7 @@ export function validateSchedule(proposal, events, manifest, reviewed, { allowSh
     if (reviewed) {
       const weekday = new Date(day + 'T00:00:00Z').getUTCDay();
       const from = localTime(start, timezone), to = localTime(end, timezone);
-      if (day > reviewed.through || localDate(end, timezone) !== day ||
+      if (day > through || localDate(end, timezone) !== day ||
           !reviewed.studyWindows.some(window => window.weekday === weekday && `${window.start}:00.000` <= from && `${window.end}:00.000` >= to)) {
         findings.push(`Study block falls outside reviewed availability ${block.eventId}`);
       }
@@ -67,7 +69,7 @@ export function validateSchedule(proposal, events, manifest, reviewed, { allowSh
         findings.push(`Study blocks leave too little break time on ${day}`);
       }
     }
-    const weeks = Math.ceil((Date.parse(reviewed.through) - Date.parse(date) + dayMs) / (7 * dayMs));
+    const weeks = Math.ceil((Date.parse(requiredThrough ?? through) - Date.parse(date) + dayMs) / (7 * dayMs));
     for (let week = 0; week < weeks; week++) {
       const scheduled = byWeek.get(week) || 0;
       const target = reviewed.targetHours * 60;

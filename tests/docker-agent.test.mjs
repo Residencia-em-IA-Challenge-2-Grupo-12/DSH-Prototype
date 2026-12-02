@@ -2,16 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {mkdir,mkdtemp,rm} from 'node:fs/promises';
+import {mkdir,rm} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
-import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ensureGatewayTokenFile} from '../src/foundation/gateway-token.mjs';
 import {startStudyBroker} from '../src/foundation/study-broker.mjs';
 import {startDockerAgent} from '../src/foundation/docker-agent.mjs';
+import {makeSocketTempDirectory} from './socket-temp-directory.mjs';
 
 test('trusted launcher binds only a private broker and internal control credential',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'study-agent-launch-')),runId=randomUUID(),ipc=join(root,'ipc');let broker,agent,call;
+  const root=await makeSocketTempDirectory('study-agent-launch-'),runId=randomUUID(),ipc=join(root,'ipc');let broker,agent,call;
   try {
     await mkdir(ipc,{mode:0o700});broker=await startStudyBroker({socketPath:join(ipc,'agent.sock'),boundary:{call:async()=>null}});
     const token=await ensureGatewayTokenFile({directory:join(root,'control')});
@@ -30,7 +30,7 @@ test('trusted launcher binds only a private broker and internal control credenti
 });
 
 test('launcher refuses a mismatched or externally connected run network',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'study-agent-reject-')),runId=randomUUID(),ipc=join(root,'ipc');let broker;
+  const root=await makeSocketTempDirectory('study-agent-reject-'),runId=randomUUID(),ipc=join(root,'ipc');let broker;
   try {
     await mkdir(ipc,{mode:0o700});broker=await startStudyBroker({socketPath:join(ipc,'agent.sock'),boundary:{call:async()=>null}});
     const token=await ensureGatewayTokenFile({directory:join(root,'control')});

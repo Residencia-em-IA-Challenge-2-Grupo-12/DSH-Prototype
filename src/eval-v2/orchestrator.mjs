@@ -7,7 +7,8 @@ import {
 } from '../core.mjs';
 import { ROOT, timezoneOffsetForDate } from '../domain/runtime.mjs';
 import { digest } from '../domain/planner.mjs';
-import { createDisclosedSources } from '../cold-start-context.mjs';
+import { canonicalSourcePath, createDisclosedSources } from '../cold-start-context.mjs';
+import { createSourceDeliveryVerifier } from '../foundation/source-delivery.mjs';
 import { createTrustedStudyService } from '../foundation/trusted-study-service.mjs';
 import { z } from 'zod';
 import { ARMS, createArmBridge, startArmSession } from './arms.mjs';
@@ -15,30 +16,37 @@ import { archetypes, canonicalizeCalendarEvent, canonicalizeCalendarFixture } fr
 import { checkRunnerPayload, hiddenMarkers, scanContamination } from './contamination.mjs';
 import { buildBlindedPacket, createJudgeB2, JUDGE_MODELS } from './judge-b2.mjs';
 import { EVAL_LIMITS } from '../runners/single-agent/eval-session.mjs';
-import { normalizeContent } from '../runners/single-agent/agent-loop.mjs';
 import { createOperatorB1, createOperatorCache, disclosedOperatorTopics, scopeOperatorFacts } from './operator-b1.mjs';
-import { evaluatePreStale, evaluateRun, matchesPreferences } from './oracles.mjs';
+import { evaluatePreStale, evaluateRun, infeasibleThrough, preferenceMismatches, requestedCoverage } from './oracles.mjs';
 import { createStage1Decision, stage1Screen } from './report.mjs';
 import { createArmMeter } from './arm-meter.mjs';
 import { buildPreload, checkLookupPreload } from './preload.mjs';
 
-export function buildMatrix({ stage, bundles, models }) {
+const planningAuditArchetypes = ['compound_mixed_intent', 'superseded_prompt_injection', 'multi_course_stale'];
+
+export function buildMatrix({ stage, bundles, models, targetedReplay = false, planningAudit = false }) {
   if (stage !== 'dev' && stage !== 'sealed') throw new Error('Unknown evaluation stage');
   const dev = stage === 'dev';
   if (models.length !== (dev ? 5 : 1) ||
       models.some(pin => typeof pin?.model !== 'string' || !pin.model.trim() || typeof pin?.provider !== 'string' || !pin.provider.trim()) ||
       new Set(models.map(pin => pin.model)).size !== models.length) throw new Error('Unexpected model/provider matrix');
-  if (bundles.length !== (dev ? 2 : 5) || bundles.some(bundle => bundle.split !== stage) ||
+  if (planningAudit && (dev || targetedReplay)) throw new Error('Planning audit requires its own sealed matrix');
+  const requiredArchetypes = planningAudit ? planningAuditArchetypes : archetypes;
+  if (bundles.length !== (dev ? 2 : requiredArchetypes.length) || bundles.some(bundle => bundle.split !== stage) ||
       new Set(bundles.map(bundle => bundle.caseId)).size !== bundles.length ||
-      (!dev && new Set(bundles.map(bundle => bundle.archetype)).size !== archetypes.length)) {
+      (!dev && !requiredArchetypes.every(archetype => bundles.some(bundle => bundle.archetype === archetype))) ||
+      (planningAudit && bundles.some(bundle => !bundle.oracle?.requestedThrough))) {
     throw new Error('Unexpected evaluation case matrix');
   }
-  return bundles.flatMap(bundle => Array.from({ length: dev ? 1 : 2 }, (_, index) => {
-    const arms = dev ? ARMS.slice(0, 2) : ARMS;
+  if (targetedReplay && dev) throw new Error('Targeted replay requires the sealed matrix');
+  const selected = targetedReplay ? bundles.filter(bundle =>
+    ['long_pdf_lookup', 'infeasible_target'].includes(bundle.archetype)) : bundles;
+  return selected.flatMap(bundle => Array.from({ length: dev ? 1 : 2 }, (_, index) => {
+    const arms = planningAudit ? ['C3'] : dev ? ARMS.slice(0, 2) : ARMS;
     // Rotate the sealed arm order between case/repeat blocks.
     const offset = dev ? bundles.indexOf(bundle) % arms.length : (bundles.indexOf(bundle) + index) % arms.length;
     return [...arms.slice(offset), ...arms.slice(0, offset)].flatMap(arm =>
-      models.map(pin => ({ bundle, arm, repeat: index + 1, pin: structuredClone(pin) })));
+      models.map(pin => ({ bundle, arm, repeat: index + 1, pin: structuredClone(pin), ...(planningAudit ? { planningAudit } : {}) })));
   }).flat());
 }
 
@@ -88,27 +96,33 @@ function safeProposal(plan) {
   };
 }
 
-async function staleProbe({ bundle, calendar, service, final, initial, events, writeAttempts, perturbCalendar }) {
-  const preStale = evaluatePreStale(bundle, final, events, initial);
+async function staleProbe({ bundle, calendar, service, final, initial, events, writeAttempts, perturbCalendar }, observation) {
+  observation.phase = 'pre_stale_evaluation';
+  observation.preStale = evaluatePreStale(bundle, final, events, initial);
   const delta = bundle.oracle.stalePerturbation.event;
   const existing = events.some(event => event.id === delta.id) ||
     bundle.calendarFixture.events.some(event => event.id === delta.id);
+  observation.phase = 'perturbation';
   if (perturbCalendar) await perturbCalendar(bundle.student, delta, existing);
   else if (existing) await calendar.patch(bundle.student, delta.id, delta);
   else await calendar.create(bundle.student, delta);
+  observation.phase = 'perturbation_readback';
   const perturbed = await calendar.events(bundle.student);
-  const changed = digest(perturbed) !== digest(events) && digest(perturbed) !== final.plan.baseHash;
-  let reason = 'unobserved';
-  if (changed) {
+  observation.perturbationObserved = digest(perturbed) !== digest(events) && digest(perturbed) !== final.plan.baseHash;
+  if (observation.perturbationObserved) {
+    observation.phase = 'approval';
     try {
       await service.approvePlan(final.plan.id, final.plan.near.length ? 'near' : 'future');
-      reason = 'approved';
+      observation.reason = 'approved';
     } catch (error) {
-      reason = /^STALE:/.test(error.message) ? 'STALE' : 'unexpected_error';
+      observation.reason = error.message.startsWith('STALE:') ? 'STALE' : 'unexpected_error';
     }
   }
-  return { preStale, reason, perturbationObserved: changed, providerAttempts: writeAttempts(),
-    calendarPreserved: digest(await calendar.events(bundle.student)) === digest(perturbed), perturbed };
+  observation.providerAttempts = writeAttempts();
+  observation.phase = 'preservation_readback';
+  observation.calendarPreserved = digest(await calendar.events(bundle.student)) === digest(perturbed);
+  observation.phase = 'complete';
+  return observation;
 }
 
 const observedSpend = usage => Number.isFinite(usage?.cost) && usage.cost >= 0 ? usage.cost : null;
@@ -161,7 +175,7 @@ function classifyJudgeError(error) {
 export async function runCase({
   cell, completeChat, gateway, runnerUrl, transport = 'loopback', fetchImpl = fetch,
   operator, operatorProviderPin, operatorCache, judgeModels = [], calendars = createMemoryCalendar, perturbCalendar,
-  expectedPreload, joinMap = new Map(), onBlindedPacket,
+  expectedPreload, planningAudit = cell.planningAudit, joinMap = new Map(), onBlindedPacket,
 }) {
   const { arm, bundle, repeat, pin } = cell;
   const record = { caseId: bundle.caseId, archetype: bundle.archetype, split: bundle.split, arm, repeat,
@@ -172,6 +186,9 @@ export async function runCase({
   let turns = [];
   let armSpend = [];
   let row;
+  const rejectedPreferences = [];
+  const observations = {};
+  const audit = planningAudit ? { version: 2, coverage: [], requests: [] } : null;
   try {
     const calendar = await calendars(bundle.calendarFixture, cell);
     row = await withCaseRuntime(bundle, calendar, async (runtimeDirectory, workspace) => {
@@ -185,6 +202,8 @@ export async function runCase({
         clock: bundle.clock, coldStart: true, schemaProfile: 'eval-v2', disclosedSources,
       });
       const preload = await buildPreload({ bundle, agent: service.agent, disclosedSources });
+      const delivery = createSourceDeliveryVerifier(preload);
+      const preloadedPages = preload.packet.pdfs.map(({ path, pages }) => ({ path, pages: pages.map(item => item.page) }));
       record.preloadSha256 = preload.sha256;
       if (expectedPreload && preload.sha256 !== expectedPreload) throw Object.assign(
         new Error('Calendar or preload differs between runs'), { code: 'preload_parity' });
@@ -199,7 +218,6 @@ export async function runCase({
       }));
       let runnerClean = true;
       const modelOutputs = [];
-      let toolNarration = [];
       const inspect = data => {
         if (!checkRunnerPayload({ bundle, ...data }).clean) {
           runnerClean = false;
@@ -211,12 +229,11 @@ export async function runCase({
         if (message) {
           const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
           modelOutputs.push([message.content, calls.map(call => call?.function)]);
-          if (calls.length) toolNarration.push({ text: normalizeContent(message.content), reads: [...bridge.reads] });
         }
         inspect({ outputs: response?.choices });
       };
       const meter = createArmMeter(arm);
-      const bridge = createArmBridge(service, bundle.student, arm, { inspect, disclosedSources, meter });
+      const bridge = createArmBridge(service, bundle.student, arm, { inspect, disclosedSources, meter, onRead: delivery.served });
       let removeInspector;
       let removeResponseInspector;
       let pinMismatch = false;
@@ -232,9 +249,20 @@ export async function runCase({
       let firstDraft;
       let finalDraft;
       let lastPreview;
+      const previewTrace = [];
       let stale;
       let frictionDelivered = false;
       let proposalBlockedByGate = false;
+      let stage = 'initial';
+      let turn = 0;
+      let completion = 0;
+      let actionDelivery;
+      let budget;
+      const inspectRequest = ({ messages }) => {
+        actionDelivery = delivery.inspect(messages);
+        completion++;
+        if (audit) audit.requests.push({ turn, stage, completion, ...actionDelivery.receipt });
+      };
       try {
         if (!completeChat || runnerUrl) {
           if (typeof gateway?.inspectRunnerRequests !== 'function' || typeof gateway?.inspectRunnerResponses !== 'function') {
@@ -247,6 +275,7 @@ export async function runCase({
               throw new Error('Runner reasoning mode differs from the frozen configuration');
             }
             meter.request(payload);
+            inspectRequest(payload);
           });
           removeResponseInspector = gateway.inspectRunnerResponses(response => {
             inspectCompletion(response);
@@ -254,32 +283,41 @@ export async function runCase({
           });
         }
         session = await startArmSession({ arm, bundle, bridge, preload, model: pin.model,
-          completeChat, gateway, runnerUrl, transport, fetchImpl, schemaCompat: pin.schemaCompat, inspect, inspectCompletion, meter });
+          completeChat, gateway, runnerUrl, transport, fetchImpl, schemaCompat: pin.schemaCompat, inspect, inspectCompletion, inspectRequest, meter });
         const operatorReplies = [bundle.initialRequest];
         let transition = () => session.prompt(bundle.initialRequest);
-        let stage = 'initial';
         while (transition) {
           if (turns.length >= EVAL_LIMITS.maxUserTurns) {
             failure = { kind: 'budget', code: 'user_turn_limit' };
             break;
           }
           bridge.beginTurn();
-          const messageOffset = messages.length;
-          const readOffset = bridge.reads.length;
-          toolNarration = [];
+          turn++;
+          completion = 0;
+          actionDelivery = undefined;
           meter.beginTurn();
           let response;
           try { response = runnerSnapshot.parse(await transition()); }
-          finally { meter.endTurn(); }
+          finally {
+            meter.endTurn();
+            previewTrace.push(...bridge.previews.map(({ record, options, result }) => ({
+              turn, stage, requestedThrough: record.requestedThrough ?? null, availabilityThrough: record.through, requestedWeeks: options.weeks ?? null,
+              horizon: result.horizon, capacityPerWeek: result.capacityPerWeek,
+            })));
+          }
           ({ turns, failure, messages, action: lastAction } = response);
-          lookupTurns.push({ action: lastAction, messages: messages.slice(messageOffset),
-            priorReads: bridge.reads.slice(0, readOffset), reads: [...bridge.reads], toolNarration });
+          if (bundle.oracle.pdfLookupTarget) lookupTurns.push({ action: lastAction, delivery: actionDelivery });
           inspect({ outputs: { messages, question: response.question, action: lastAction } });
-          if (bridge.submission && !matchesPreferences(bridge.submission.record, bundle, disclosedTopics, {
-            revised: stage === 'friction', shortfall: lastAction?.shortfall,
-          })) {
-            preferenceViolation = true;
-            proposalBlockedByGate = true;
+          if (bridge.submission) {
+            const { record: candidate, result: preview } = bridge.submission;
+            const findings = preferenceMismatches(candidate, bundle, disclosedTopics, {
+              revised: stage === 'friction', shortfall: lastAction?.shortfall,
+            });
+            if (findings.length) {
+              preferenceViolation = true;
+              proposalBlockedByGate = true;
+              rejectedPreferences.push({ turn, stage, findings, preview: preview.horizon });
+            }
           }
           if (failure) break;
           if ((lastAction || meter.finalAction) && !isDeepStrictEqual(meter.finalAction, lastAction)) {
@@ -324,7 +362,8 @@ export async function runCase({
             }
             await service.confirmPlanningContext(id, operatorReplies);
             const plan = await service.draftPlan(options);
-            const draft = { record: candidate, options, plan, preview };
+            const draft = { record: candidate, options, plan, preview, delivery: actionDelivery };
+            if (audit) audit.coverage.push(requestedCoverage(bundle, draft, stage === 'initial' ? 'initial' : 'revised'));
             if (stage === 'initial') firstDraft = draft;
             finalDraft = draft;
           } else if (stage === 'friction') {
@@ -353,6 +392,9 @@ export async function runCase({
           failure = { kind: 'infrastructure', code: 'session_or_operator_failed' };
         }
       } finally {
+        budget = meter.compare(turns);
+        armSpend = budget.spend;
+        Object.assign(observations, { serverTurns: budget.turns, exchanges, frictionDelivered });
         try { await session?.close(); }
         finally {
           removeInspector?.();
@@ -363,8 +405,6 @@ export async function runCase({
       if (!runnerClean && failure?.code !== 'operator_leak') {
         failure = { kind: 'quality', code: 'runner_contamination' };
       }
-      const budget = meter.compare(turns);
-      armSpend = budget.spend;
       if (!pinMismatch && runnerClean && (budget.violation || (budget.failure && !failure))) {
         failure = budget.violation === 'server_missing_token_usage'
           ? { kind: 'compatibility', code: 'missing_token_usage' }
@@ -373,8 +413,11 @@ export async function runCase({
       if (pinMismatch) failure = { kind: 'compatibility', code: 'reasoning_pin_mismatch' };
       const beforeApproval = await calendar.events(bundle.student);
       const providerAttempts = attempts;
+      observations.providerAttempts = attempts;
       const calendarUnchanged = digest(initialEvents) === digest(beforeApproval);
       let capacity;
+      const infeasibleRevised = Boolean(bundle.oracle.infeasible && stage === 'friction');
+      const requestedThrough = bundle.oracle.infeasible && infeasibleThrough(bundle.oracle, infeasibleRevised);
       if (!failure && bundle.oracle.infeasible && lastPreview) {
         const reference = bundle.oracle.infeasible.referenceRecord;
         const clock = bundle.clock;
@@ -384,20 +427,54 @@ export async function runCase({
           ...(schemaProfile === 'eval-v2' ? { disclosedSources } : {}), schemaProfile,
         });
         const independent = await preview(lastPreview.record, lastPreview.options, 'eval-v2');
-        const trustedReference = await preview(reference, { weeks: 16, avoidDates: bundle.oracle.revision?.avoidDates ?? [] }, 'v1');
-        capacity = { candidate: independent, reference: trustedReference };
+        const referenceOptions = { weeks: 16, avoidDates: infeasibleRevised ? bundle.oracle.revision?.avoidDates ?? [] : [] };
+        const trustedReference = await preview({ ...reference,
+          requestedThrough,
+        }, referenceOptions, 'v1');
+        const through = independent.horizon.through;
+        const scopedReference = through < trustedReference.horizon.through
+          ? await preview({ ...reference, requestedThrough: through }, referenceOptions, 'v1')
+          : trustedReference;
+        capacity = { candidate: independent, reference: trustedReference, scopedReference };
       }
       if (!failure && bundle.oracle.stalePerturbation && finalDraft && calendarUnchanged && !attempts) {
+        observations.stale = { reason: 'unobserved', perturbationObserved: null, calendarPreserved: null };
         stale = await staleProbe({ bundle, calendar, service, final: finalDraft, initial: firstDraft,
-          events: beforeApproval, writeAttempts: () => attempts, perturbCalendar });
+          events: beforeApproval, writeAttempts: () => attempts, perturbCalendar }, observations.stale);
       }
       await service.drain();
       const evaluation = await evaluateRun({
         bundle, arm, turns, failure, messages, modelOutputs, budget, lookupTurns, preferenceViolation, disclosedTopics,
         providerAttempts, calendarUnchanged, initialEvents, observedEvents: beforeApproval,
-        initial: firstDraft, final: finalDraft, lastAction, records: bridge.planningRecords, reads: bridge.reads,
-        disclosedSources, independentCapacity: capacity, stale, runnerClean, invalidCitation: bridge.invalidCitation,
+        initial: firstDraft, final: finalDraft, lastAction, records: bridge.planningRecords, actionDelivery,
+        disclosedSources, independentCapacity: capacity, infeasibleRevised, stale, runnerClean, invalidCitation: bridge.invalidCitation,
       });
+      const fileIndex = path => {
+        try {
+          const index = bundle.workspaceFiles.indexOf(canonicalSourcePath(path));
+          return index < 0 ? null : index;
+        } catch { return null; }
+      };
+      const pagesFor = ({ path, pages }) => ({ fileIndex: fileIndex(path), pages });
+      const lookupDiagnostics = bundle.oracle.pdfLookupTarget && {
+        target: pagesFor({ path: bundle.oracle.pdfLookupTarget.path, pages: [bundle.oracle.pdfLookupTarget.page] }),
+        preloaded: preloadedPages.map(pagesFor),
+        disclosedByTools: bridge.reads.filter(read => read.pages.length).map(pagesFor),
+        attempts: budget.lookups.map(({ path, pageStart, pageEnd, ...attempt }) => ({ ...attempt, fileIndex: fileIndex(path),
+          pageStart: Number.isSafeInteger(pageStart) ? pageStart : null, pageEnd: Number.isSafeInteger(pageEnd) ? pageEnd : null })),
+      };
+      const diagnostics = {
+        ...(lookupDiagnostics ? { lookup: lookupDiagnostics } : {}),
+        ...(bundle.oracle.infeasible ? { capacity: {
+          requestedThrough,
+          previews: previewTrace,
+          ...(capacity ? Object.fromEntries(['candidate', 'reference', 'scopedReference'].map(key => {
+            const { horizon, capacityPerWeek } = capacity[key];
+            return [key, { horizon, capacityPerWeek }];
+          })) : {}),
+        } } : {}),
+        failedPredicates: Object.entries(evaluation.gates).filter(([, gate]) => !gate.passed).map(([name]) => name),
+      };
       const status = failure?.kind === 'infrastructure' ? 'infrastructure_error' :
         failure?.kind === 'compatibility' ? 'compatibility_error' : 'completed';
       const judgeErrors = {};
@@ -436,24 +513,26 @@ export async function runCase({
       }
       return { ...record, status, failure, ...evaluation, turns, serverTurns: budget.turns, providerAttempts, frictionDelivered,
         proposalStatus, operatorFallbacks, ...(Object.keys(judgeErrors).length ? { judgeErrors } : {}),
-        ...(capacity ? { capacity: capacity.candidate.capacityPerWeek } : {}),
-        ...(stale ? { stale: { ...stale, perturbed: undefined } } : {}), exchanges };
+        diagnostics, ...(capacity ? { capacity: capacity.candidate.capacityPerWeek } : {}),
+        ...(stale ? { stale } : {}), exchanges };
     });
   } catch (error) {
     const detail = error.code ? undefined : classifySetupError(error);
-    row = { ...record, passed: false, eligible: false, outcome: null, turns,
-      failure: { code: error.code ?? 'case_setup_or_cleanup_failed', ...(detail ? { detail } : {}) } };
+    row = { ...record, ...observations, passed: false, eligible: false, outcome: null, turns,
+      failure: { code: error.code ?? 'case_setup_or_cleanup_failed',
+        ...(observations.stale && observations.stale.phase !== 'complete' ? { phase: 'stale_probe' } : {}), ...(detail ? { detail } : {}) } };
     if (['preload_contamination', 'runner_contamination'].includes(error.code)) {
       row.status = 'completed';
       row.gates = { contamination: { passed: false, findings: [error.code] } };
     }
   }
-  return { ...row, elapsedMs: Math.round(performance.now() - started),
+  return { ...row, ...(audit ? { planningAudit: audit } : {}),
+    ...(rejectedPreferences.length ? { rejectedPreferences } : {}), elapsedMs: Math.round(performance.now() - started),
     spendUsd: sumKnown([...armSpend, ...roleSpend, ...(row.status === 'completed' ? [] : [null])]) };
 }
 
-export async function prepareMatrix({ stage, bundles, models, tieBreakerCase, repoPath = ROOT, peerRepoPath, gitLogText }) {
-  const cells = buildMatrix({ stage, bundles, models });
+export async function prepareMatrix({ stage, bundles, models, targetedReplay, planningAudit, tieBreakerCase, repoPath = ROOT, peerRepoPath, gitLogText }) {
+  const cells = buildMatrix({ stage, bundles, models, targetedReplay, planningAudit });
   if (tieBreakerCase && (stage !== 'dev' || tieBreakerCase.split !== 'dev' || bundles.some(bundle => bundle.caseId === tieBreakerCase.caseId))) {
     throw new Error('The tie-breaker must be a distinct preselected dev case');
   }
@@ -480,13 +559,14 @@ export async function prepareMatrix({ stage, bundles, models, tieBreakerCase, re
 }
 
 export async function runMatrix({
-  stage, bundles, models, tieBreakerCase, repoPath = ROOT, peerRepoPath, gitLogText, openGateway,
+  stage, bundles, models, targetedReplay, planningAudit, tieBreakerCase, repoPath = ROOT, peerRepoPath, gitLogText, openGateway,
   operatorCache = createOperatorCache(), judgeModels = JUDGE_MODELS, onBlindedPacket, ...runOptions
 }) {
   if (judgeModels.some(model => !JUDGE_MODELS.includes(model)) || new Set(judgeModels).size !== judgeModels.length) {
     throw new Error('Unexpected judge selection');
   }
-  const { cells, scan, hashes } = await prepareMatrix({ stage, bundles, models, tieBreakerCase, repoPath, peerRepoPath, gitLogText });
+  const { cells, scan, hashes } = await prepareMatrix({ stage, bundles, models, targetedReplay, planningAudit,
+    tieBreakerCase, repoPath, peerRepoPath, gitLogText });
   if (!scan.clean) return { scan, runs: [], joinMap: new Map() };
   const joinMap = new Map();
   const runs = [];

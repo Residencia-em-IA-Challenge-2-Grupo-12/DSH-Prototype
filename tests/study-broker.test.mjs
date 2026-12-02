@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chmod,mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {chmod,readFile,rm,stat,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {startStudyBroker,createStudyBrokerClient} from '../src/foundation/study-broker.mjs';
+import {makeSocketTempDirectory} from './socket-temp-directory.mjs';
 
 test('the local agent broker forwards only to its supplied service and fails closed on disconnect',async()=>{
-  const directory=await mkdtemp(join(tmpdir(),'study-broker-')),socketPath=join(directory,'agent.sock');
+  const directory=await makeSocketTempDirectory('study-broker-'),socketPath=join(directory,'agent.sock');
   const calls=[];let server;
   try {
     server=await startStudyBroker({socketPath,boundary:{async call(method,args){calls.push({method,args});if(method!=='list_calendar')throw new Error('Agent operation is not available');return {events:[{id:'synthetic'}]};}}});
@@ -23,7 +23,7 @@ test('the local agent broker forwards only to its supplied service and fails clo
 });
 
 test('a broker never replaces an existing socket path or uses a public directory',async()=>{
-  const directory=await mkdtemp(join(tmpdir(),'study-broker-path-')),socketPath=join(directory,'agent.sock');
+  const directory=await makeSocketTempDirectory('study-broker-path-'),socketPath=join(directory,'agent.sock');
   try {
     await writeFile(socketPath,'do not overwrite');
     await assert.rejects(startStudyBroker({socketPath,boundary:{call:async()=>null}}));

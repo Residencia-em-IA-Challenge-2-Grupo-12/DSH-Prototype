@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {mkdtemp,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {rm} from 'node:fs/promises';
+import {makeSocketTempDirectory} from './socket-temp-directory.mjs';
 import {join} from 'node:path';
 import {startControllerRpc,createControllerClient} from '../src/foundation/controller-rpc.mjs';
 import {createManagedHttpHandler} from '../src/foundation/managed-http.mjs';
 
 test('local HTTP reaches only the trusted controller operations through private IPC',async()=>{
-  const dir=await mkdtemp(join(tmpdir(),'study-controller-')),calls=[];let rpc,web;
+  const dir=await makeSocketTempDirectory('study-controller-', 'control.sock'),calls=[];let rpc,web;
   try{
     rpc=await startControllerRpc({socketPath:join(dir,'control.sock'),api:{runStatus:async()=>({run:{id:'run-a'},available:true}),approve:async(...args)=>{calls.push(args);return {applied:true};}}});
     let handle;web=http.createServer((req,res)=>handle(req,res));await new Promise(resolve=>web.listen(0,'127.0.0.1',resolve));
@@ -21,7 +21,7 @@ test('local HTTP reaches only the trusted controller operations through private 
 });
 
 test('controller timeout returns an unconfirmed mutation while explicit rejection remains definite',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'study-controller-'));
+  const directory=await makeSocketTempDirectory('study-controller-', 'control.sock');
   const socketPath=join(directory,'control.sock');
   let rpc,web,finishApproval,reportApplied;
   const releaseApproval=new Promise(resolve=>{finishApproval=resolve;});

@@ -41,6 +41,44 @@ export function diffSnapshots(before, after) {
   return result;
 }
 
+export function planningHorizon(student, { weeks = 4, today: date = FIXED_TODAY, timezoneOffset = DEFAULT_TIMEZONE_OFFSET } = {}) {
+  validateClock(date, timezoneOffset);
+  const { requestedThrough } = student;
+  const optionWeeks = Number(weeks);
+  if (!Number.isInteger(optionWeeks) || optionWeeks < 1 || optionWeeks > 16) {
+    throw new Error('Weeks must be between 1 and 16');
+  }
+  if (requestedThrough !== undefined) {
+    validateClock(requestedThrough, timezoneOffset);
+    if (new Date(requestedThrough).toISOString().slice(0, 10) !== requestedThrough) throw new Error('Invalid requested plan end date');
+    if (requestedThrough < date) throw new Error('The requested plan end date is before the planning date');
+  }
+  const today = Date.parse(`${date}T00:00:00${timezoneOffset}`);
+  const upcomingDeadlines = student.courses.map(c => Date.parse(c.deadline)).filter(deadline => deadline > today);
+  const deadline = upcomingDeadlines.length ? Math.min(...upcomingDeadlines) : today;
+  const maxWeeks = Math.max(1, Math.ceil((deadline - today) / (7 * 86_400_000)));
+  const scopedEnd = student.availabilityThrough
+    ? Date.parse(`${student.availabilityThrough}T00:00:00${timezoneOffset}`) + 86_400_000
+    : Infinity;
+  const weekMs = 7 * 86_400_000;
+  const requestedEnd = requestedThrough === undefined
+    ? today + optionWeeks * weekMs
+    : Date.parse(`${requestedThrough}T00:00:00${timezoneOffset}`) + 86_400_000;
+  const deadlineEnd = today + maxWeeks * weekMs;
+  const limitEnd = today + 16 * weekMs;
+  const horizonEnd = Math.min(requestedEnd, scopedEnd, deadlineEnd, limitEnd);
+  const count = Math.ceil((horizonEnd - today) / weekMs);
+  const effectiveThrough = addDaysIso(date, (horizonEnd - today) / 86_400_000 - 1);
+  let clampedBy = 'requested';
+  if (horizonEnd < requestedEnd) {
+    if (horizonEnd === scopedEnd) clampedBy = 'availability_through';
+    else if (horizonEnd === deadlineEnd) clampedBy = 'earliest_deadline';
+    else clampedBy = 'planner_limit';
+  }
+  return { weeks: count, through: effectiveThrough, clampedBy,
+    ...(requestedThrough !== undefined ? { requestedThrough } : {}) };
+}
+
 export function planScheduleDetails(
   student,
   events,
@@ -60,8 +98,6 @@ export function planScheduleDetails(
   validateClock(clockDate, timezoneOffset);
   const target = Number(hours ?? student.targetHours);
   if (!Number.isInteger(target) || target < 0 || target > 20) throw new Error('Hours must be a whole number between 0 and 20');
-  const requested = Number(weeks);
-  if (!Number.isInteger(requested) || requested < 1 || requested > 16) throw new Error('Weeks must be between 1 and 16');
   if (!Array.isArray(avoidDates) || avoidDates.length > 112 || avoidDates.some(d => typeof d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d))) {
     throw new Error('Avoid dates must be ISO dates');
   }
@@ -104,26 +140,12 @@ export function planScheduleDetails(
   const start = new Date(`${clockDate}T00:00:00Z`);
   const today = Date.parse(`${clockDate}T00:00:00${timezoneOffset}`);
   const nextWeekStart = Date.parse(`${addDaysIso(clockDate, 7)}T00:00:00${timezoneOffset}`);
-  const upcomingDeadlines = student.courses.map(c => Date.parse(c.deadline)).filter(deadline => deadline > today);
-  const deadline = upcomingDeadlines.length ? Math.min(...upcomingDeadlines) : today;
-  const maxWeeks = Math.max(1, Math.ceil((deadline - today) / (7 * 86_400_000)));
-  const scopedEnd = student.availabilityThrough
-    ? Date.parse(`${student.availabilityThrough}T00:00:00${timezoneOffset}`) + 86_400_000
-    : Infinity;
-  const scopedWeeks = Number.isFinite(scopedEnd) ? Math.ceil((scopedEnd - today) / (7 * 86_400_000)) : Infinity;
-  const count = Math.min(requested, maxWeeks, 16, scopedWeeks);
-  const horizonEnd = Math.min(today + count * 7 * 86_400_000, scopedEnd);
-  const weekSpanThrough = addDaysIso(clockDate, count * 7 - 1);
-  const effectiveThrough =
-    student.availabilityThrough && student.availabilityThrough < weekSpanThrough
-      ? student.availabilityThrough
-      : weekSpanThrough;
-  let clampedBy = 'requested';
-  if (count < requested) {
-    clampedBy = scopedWeeks <= maxWeeks && scopedWeeks < requested ? 'availability_through' : 'earliest_deadline';
-  } else if (student.availabilityThrough && student.availabilityThrough < weekSpanThrough) {
-    clampedBy = 'availability_through';
-  }
+  const horizon = planningHorizon(student, { weeks, today: clockDate, timezoneOffset });
+  const { weeks: count, through: effectiveThrough, clampedBy, requestedThrough } = horizon;
+  const horizonEnd = Date.parse(`${effectiveThrough}T00:00:00${timezoneOffset}`) + 86_400_000;
+  const requested = requestedThrough === undefined
+    ? Number(weeks)
+    : Math.ceil((Date.parse(`${requestedThrough}T00:00:00${timezoneOffset}`) + 86_400_000 - today) / (7 * 86_400_000));
 
   const replaceable = events.filter(
     event =>
@@ -214,7 +236,7 @@ export function planScheduleDetails(
     for (let d = 0; d < 7; d++) {
       const day = new Date(start.getTime() + (w * 7 + d) * 86_400_000);
       const dayKey = day.toISOString().slice(0, 10);
-      if (avoidDates.includes(dayKey) || (student.availabilityThrough && dayKey > student.availabilityThrough)) continue;
+      if (avoidDates.includes(dayKey) || dayKey > effectiveThrough) continue;
       for (const window of windows.filter(item => item.weekday === day.getUTCDay())) {
         for (let minute = parseTime(window.start); minute + 60 <= parseTime(window.end); minute += 15) {
           const dt = new Date(day.getTime() + minute * 60_000);
@@ -291,6 +313,7 @@ export function planScheduleDetails(
       ...(focus ? [`Course focus: ${focus.name}; other courses may still receive blocks.`] : []),
     ],
     ...(allocation ? { allocation } : {}),
+    ...(requestedThrough !== undefined ? { horizon } : {}),
     outlook,
     near: blocks.filter(block => block.status === 'confirmed'),
     future: blocks.filter(block => block.status === 'tentative'),
@@ -349,6 +372,8 @@ export function planScheduleDetails(
       effectiveWeeks: count,
       through: effectiveThrough,
     });
+  } else if (clampedBy === 'planner_limit') {
+    findings.push({ code: 'HORIZON_CLAMPED_BY_PLANNER_LIMIT', severity: 'info', requestedWeeks: requested, effectiveWeeks: count });
   }
   for (const course of activeCourses) {
     if (!coveredCourses.has(course.name)) {
@@ -360,7 +385,7 @@ export function planScheduleDetails(
   return {
     ok,
     plan,
-    horizon: { weeks: count, through: effectiveThrough, clampedBy },
+    horizon,
     capacityPerWeek,
     findings,
   };

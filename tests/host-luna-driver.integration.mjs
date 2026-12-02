@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {readFile,rm} from 'node:fs/promises';
+import {makeSocketTempDirectory,managedBrokerSocket} from './socket-temp-directory.mjs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {createHostLunaDriver} from '../src/foundation/host-luna-driver.mjs';
@@ -38,7 +38,7 @@ class ScriptedSession{
 
 test('host fallback: real simulator and HTTP support question, correction, near-only approval and verified retirement',
   {skip:process.env.STUDY_DOCKER_TEST!=='1',timeout:90000},async()=>{
-  const root=await mkdtemp(path.join(tmpdir(),'study-host-ui-'));let manager,driver,rpc,web,run;
+  const root=await makeSocketTempDirectory('study-host-ui-', managedBrokerSocket);let manager,driver,rpc,web,run;
   const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
   try{
     manager=await createExclusiveRunManager({root,driverFactory:({lease})=>{
@@ -84,7 +84,7 @@ test('host fallback: real simulator and HTTP support question, correction, near-
 
 test('host fallback archives a known pre-service startup failure before verified retirement',
   {skip:process.env.STUDY_DOCKER_TEST!=='1',timeout:90000},async()=>{
-  const root=await mkdtemp(path.join(tmpdir(),'study-host-startup-failure-'));
+  const root=await makeSocketTempDirectory('study-host-startup-failure-', managedBrokerSocket);
   let manager,driver,lease,runId,attempts=0;
   const sessionFactory=()=>({child:null,snapshot:()=>({student:'bruno',messages:[],question:null,busy:false,error:null}),
     prompt:async()=>{},answer:async()=>{},cancelQuestion:async()=>{},stop(){}});
