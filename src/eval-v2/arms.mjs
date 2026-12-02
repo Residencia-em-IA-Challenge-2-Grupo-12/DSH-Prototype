@@ -21,11 +21,15 @@ const toolSchemas = {
   propose_planning_context: candidateSchema.pick({ record: true }),
 };
 
-export function createArmBridge(service, student, arm, { inspect, disclosedSources, meter, onRead } = {}) {
+export function armMethods(arm) {
   if (!ARMS.includes(arm)) throw new Error('Unknown challenger');
   const allowed = EVAL_TOOL_METHODS.filter(method => arm === 'C3' || method === 'preview_plan' ||
     method === 'propose_planning_context' || (method === 'read_synthetic_file' && arm === 'C1'));
-  const allowedMethods = [...allowed, 'verify_source_citation'];
+  return [...allowed, 'verify_source_citation'];
+}
+
+export function createArmBridge(service, student, arm, { inspect, disclosedSources, meter, onRead } = {}) {
+  const allowedMethods = armMethods(arm);
   const planningRecords = [];
   const reads = [];
   let previews = [];
@@ -111,7 +115,7 @@ export function createArmBridge(service, student, arm, { inspect, disclosedSourc
 }
 
 export async function startArmSession({
-  arm, bundle, bridge, preload, model, completeChat, gateway, runnerUrl,
+  arm, bundle, bridge, preload, model, completeChat, gateway, runnerUrl, architecture, createSession = createEvalSession,
   transport = 'loopback', schemaCompat = 'standard', fetchImpl = fetch, inspect, inspectCompletion, inspectRequest, meter,
 }) {
   const mode = EVAL_MODES[ARMS.indexOf(arm)];
@@ -131,21 +135,25 @@ export async function startArmSession({
       reasoningEffort: gateway.reasoningEffort,
     }));
     return {
-      ...createEvalSession({
-        ...common, completeChat: complete && (async request => {
+      ...await createSession({
+        ...common, completeChat: complete && (async (request, meta) => {
           check(request.messages, request.tools);
           if (completeChat) {
-            meter?.request(request);
-            inspectRequest?.(request);
+            meter?.request(request, meta);
+            inspectRequest?.(request, meta);
           }
-          const response = await complete(request);
+          const started = performance.now();
+          const response = await complete(request, meta);
           if (completeChat) {
-            meter?.response(response);
-            inspectCompletion?.(response);
+            const resultMeta = architecture && { ...meta, servedModel: response?.model ?? null, elapsedMs: performance.now() - started };
+            meter?.response(response, resultMeta);
+            inspectCompletion?.(response, resultMeta);
           }
           return response;
         }),
-        model, schemaCompat,
+        model, schemaCompat, transport,
+        ...(architecture ? { architecture, nullModel: architecture.allowZeroCompletionTurn === true,
+          authorizeDeterministicAction: meter?.authorizeDeterministicAction } : {}),
         async bridgeCall(method, args) {
           try { return { isError: false, result: await bridge.service.agent.call(method, { ...args, student }) }; }
           catch (error) { return { isError: true, error: error.message }; }
@@ -157,11 +165,13 @@ export async function startArmSession({
   const runner = syntheticHttpUrl(runnerUrl, {
     transport, peer: EVAL_RUNNER_ORIGIN, routes: ['/'], message: 'Invalid Eval v2 runner URL',
   });
-  if (gateway?.runnerToken && (transport !== 'compose-eval' || runner.origin !== EVAL_RUNNER_ORIGIN)) {
+  const runnerToken = architecture && transport === 'loopback' ? undefined : gateway?.runnerToken;
+  if (runnerToken && (transport !== 'compose-eval' || runner.origin !== EVAL_RUNNER_ORIGIN)) {
     throw new Error('Gateway runner credentials require the fixed Compose runner');
   }
   const toolBridge = await startTrustedToolBridge({
-    student, service: bridge.service, transport, mountToolBridge: gateway?.mountToolBridge,
+    student, service: bridge.service, transport,
+    mountToolBridge: transport === 'compose-eval' ? gateway?.mountToolBridge : undefined,
   });
   const request = async (method, route, data) => {
     const response = await fetchImpl(runner.origin + route, {
@@ -178,15 +188,19 @@ export async function startArmSession({
     return response.json();
   };
   let sessionId;
+  let engine;
   try {
     const body = { ...common, version: 1, runId: randomUUID(), sessionProfile: 'eval-v2',
-      ...(gateway?.runnerToken ? { runnerToken: gateway.runnerToken } : {}),
+      ...(architecture ? { architectureId: architecture.architectureId } : {}),
+      ...(runnerToken ? { runnerToken } : {}),
       toolBridge: { url: toolBridge.url, token: toolBridge.token, methods: bridge.service.agent.allowedMethods() } };
     check(body);
     const started = await request('POST', '/sessions', body);
     sessionId = z.string().regex(/^[\w.-]{1,128}$/).parse(started.sessionId);
-    if (started.engine?.model !== model || started.schemaCompat !== schemaCompat) {
-      throw Object.assign(new Error('The runner differs from the frozen model or schema mode'), { code: 'runner_pin_mismatch' });
+    engine = started.engine;
+    if (engine?.model !== model || started.schemaCompat !== schemaCompat ||
+        (architecture && (engine.architectureId !== architecture.architectureId || !isDeepStrictEqual(engine.roles, architecture.roles)))) {
+      throw Object.assign(new Error('The runner differs from the frozen pin'), { code: 'runner_pin_mismatch' });
     }
   } catch (error) {
     try { if (sessionId) await request('DELETE', `/sessions/${encodeURIComponent(sessionId)}`); }
@@ -200,6 +214,7 @@ export async function startArmSession({
   };
   return {
     sessionId,
+    ...(architecture ? { engine } : {}),
     snapshot: () => request('GET', route + '/snapshot'),
     prompt: text => send('prompt', { text }),
     answer: (requestId, answers) => send('answer', { requestId, answers }),

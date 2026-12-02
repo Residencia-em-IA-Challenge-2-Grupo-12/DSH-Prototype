@@ -187,7 +187,7 @@ function retryDelayFor(response, attempt, baseDelayMs) {
 // Construct one gateway per run. Only runnerToken crosses into the runner.
 // Pricing and model policies come from the trusted evaluator configuration.
 export function createEvalGateway({
-  roleAModel, roleAProvider = 'openrouter', modelPolicies = {}, apiKeys = process.env, budget, fetchImpl = fetch,
+  roleAModel, roleAProvider = 'openrouter', routerRole, modelPolicies = {}, apiKeys = process.env, budget, fetchImpl = fetch,
   maxTransientRetries = 3, retryBaseDelayMs = 1500,
 } = {}) {
   if (typeof roleAModel !== 'string' || !roleAModel.trim() || judgeModels.has(roleAModel) || roleAModel === operatorModel ||
@@ -204,6 +204,19 @@ export function createEvalGateway({
     [operatorModel, routes.openrouter],
     ...judgeModels.entries(),
   ]);
+  const primaryRoute = routes[roleAProvider];
+  let routerRoute;
+  if (routerRole !== undefined) {
+    if (typeof routerRole?.model !== 'string' || !routerRole.model.trim() || routerRole.model === operatorModel ||
+        !Object.hasOwn(routes, routerRole.provider)) throw new Error('Invalid Eval router role');
+    routerRoute = routes[routerRole.provider];
+    if (routeByModel.has(routerRole.model) && routeByModel.get(routerRole.model) !== routerRoute) {
+      throw new Error('The Eval router model already has a different route');
+    }
+    routeByModel.set(routerRole.model, routerRoute);
+    bindings.agent.set(routerRole.model, routerRoute);
+  }
+  const routerModel = routerRole?.model;
   const policies = new Map();
   for (const [model, modelRoute] of routeByModel.entries()) {
     const policy = Object.hasOwn(modelPolicies, model) ? structuredClone(modelPolicies[model]) : {};
@@ -239,6 +252,7 @@ export function createEvalGateway({
   let bridge;
   let inspectRunnerRequest;
   let inspectRunnerResponse;
+  let inspectRetries = false;
 
   const server = createServer(async (req, res) => {
     if (active && req.url === TOOL_BRIDGE_ROUTE && bridge) return bridge(req, res);
@@ -252,6 +266,14 @@ export function createEvalGateway({
     catch { return send(res, 400, { error: 'Invalid gateway request body' }); }
     const route = bindings[role].get(input.model);
     if (!route || route.path !== req.url) return send(res, 403, { error: 'Model or route unavailable for this role' });
+    const routerMatch = role === 'agent' && routerRoute === route && routerModel === input.model;
+    const roleHeader = req.headers['x-eval-role'];
+    if (roleHeader !== undefined && (roleHeader !== 'router' || !routerMatch)) {
+      return send(res, 403, { error: 'Requested Eval role unavailable for this model and route' });
+    }
+    const roleTag = routerMatch && (input.model !== roleAModel || route !== primaryRoute || roleHeader === 'router')
+      ? 'router' : 'primary';
+    const requestMeta = { roleTag, model: input.model, routePath: route.path, servedModel: null, elapsedMs: null, costSource: null };
 
     const policy = policies.get(input.model);
     const key = upstreamKeys.get(route);
@@ -262,7 +284,7 @@ export function createEvalGateway({
           (policy.providerOnly?.length !== 1 || input.reasoning_effort !== 'low' || input.max_tokens !== 4096)) {
         throw new Error('Role B2 chat requires the pinned provider, low reasoning, and 4096 output tokens');
       }
-      if (role === 'agent') inspectRunnerRequest?.(input);
+      if (role === 'agent') inspectRunnerRequest?.(input, requestMeta);
       body = prepareRequest(input, route, policy);
       estimate = estimateCost(body, policy.pricing, route.decision);
     } catch (error) { return send(res, 400, { error: error.message }); }
@@ -287,6 +309,7 @@ export function createEvalGateway({
     let inBackoff = false;
     try {
       let upstream;
+      let attemptStarted;
       for (let attempt = 0; ; attempt++) {
         if (!active) {
           await budget.settle(reservation.id, { actualUsd: 0, ...(route.decision ? { outputTokens: 0 } : {}) });
@@ -297,6 +320,15 @@ export function createEvalGateway({
           if (!res.destroyed) res.destroy();
           return;
         }
+        if (attempt && role === 'agent' && inspectRetries) {
+          try {
+            inspectRunnerRequest?.(input, { ...requestMeta, retry: true, elapsedMs: performance.now() - attemptStarted });
+          } catch (error) {
+            await budget.settle(reservation.id, { actualUsd: null });
+            return send(res, 422, { error: error.message });
+          }
+        }
+        attemptStarted = performance.now();
         upstream = await fetchImpl(route.url, {
           method: 'POST',
           headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
@@ -331,7 +363,10 @@ export function createEvalGateway({
       const result = { ...payload,
         usage: { ...payload.usage, input_tokens: inputTokens, output_tokens: outputTokens, cost: actualUsd, cost_source: source } };
       if (role === 'agent' && inspectRunnerResponse) {
-        try { inspectRunnerResponse(result); }
+        try {
+          inspectRunnerResponse(result, { ...requestMeta, servedModel: payload.model ?? null,
+            elapsedMs: performance.now() - attemptStarted, costSource: source });
+        }
         catch { return send(res, 422, { error: 'Runner response failed evaluator checks' }); }
       }
       return send(res, 200, result);
@@ -348,10 +383,15 @@ export function createEvalGateway({
 
   return {
     server, runnerToken, operatorToken, judgeToken,
-    inspectRunnerRequests(inspect) {
+    inspectRunnerRequests(inspect, { includeRetries = false } = {}) {
       if (!active || inspectRunnerRequest || typeof inspect !== 'function') throw new Error('Cannot inspect eval runner requests');
       inspectRunnerRequest = inspect;
-      return () => { if (inspectRunnerRequest === inspect) inspectRunnerRequest = undefined; };
+      inspectRetries = includeRetries;
+      return () => {
+        if (inspectRunnerRequest !== inspect) return;
+        inspectRunnerRequest = undefined;
+        inspectRetries = false;
+      };
     },
     inspectRunnerResponses(inspect) {
       if (!active || inspectRunnerResponse || typeof inspect !== 'function') throw new Error('Cannot inspect eval runner responses');

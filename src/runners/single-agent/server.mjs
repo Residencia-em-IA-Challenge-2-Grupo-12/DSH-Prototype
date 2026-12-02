@@ -79,6 +79,8 @@ export async function startSingleAgentServer({
   mode = 'live',
   harness = 'single-agent-http-v1',
   engineName,
+  architectureId,
+  roles,
   maxSteps = 24,
   schemaCompat = 'standard',
   transport = 'loopback',
@@ -134,6 +136,8 @@ export async function startSingleAgentServer({
             mode,
             model,
             harness,
+            ...(architectureId === undefined ? {} : { architectureId }),
+            ...(roles === undefined ? {} : { roles }),
           },
           usage: { availability: 'unknown' },
         });
