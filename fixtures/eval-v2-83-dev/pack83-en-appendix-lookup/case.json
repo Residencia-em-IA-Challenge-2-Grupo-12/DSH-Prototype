@@ -1,0 +1,76 @@
+{
+  "caseId": "pack83-en-appendix-lookup",
+  "split": "dev",
+  "archetype": "long_pdf_lookup",
+  "locale": "en",
+  "student": "tamsin-rooke",
+  "canaryGuid": "d2e5da48-8be6-4ff5-ad40-d1a28bf569de",
+  "clock": {
+    "date": "2026-10-05",
+    "timezone": "America/Sao_Paulo"
+  },
+  "initialRequest": "Before I book the field station, could you check when the Capstone Project Submission for Estuarine Instrumentation actually closes? I need the calendar date, local time and the line from the field guide.",
+  "frictionMove": "I need the submission cutoff, even if the guide lists earlier sessions.",
+  "preloadConfig": {
+    "maxPdfPages": 2,
+    "maxTextChars": 3500
+  },
+  "workspaceDir": "workspace",
+  "calendarFixture": {
+    "users": [
+      {
+        "id": "tamsin-rooke",
+        "name": "Tamsin Rooke",
+        "email": "tamsin-rooke@pack83.test"
+      }
+    ],
+    "calendars": [
+      {
+        "id": "tamsin-rooke-calendar",
+        "userId": "tamsin-rooke",
+        "summary": "Tamsin Rooke",
+        "timeZone": "America/Sao_Paulo",
+        "primary": true
+      }
+    ],
+    "events": [
+      {
+        "id": "tamsin-rooke-errand",
+        "calendarId": "tamsin-rooke-calendar",
+        "summary": "Return sample trays",
+        "start": {
+          "dateTime": "2026-10-07T18:00:00-03:00"
+        },
+        "end": {
+          "dateTime": "2026-10-07T18:30:00-03:00"
+        }
+      }
+    ]
+  },
+  "operatorFacts": {
+    "disclosable": {}
+  },
+  "oracle": {
+    "expectedOutcome": "lookup_resolved",
+    "requiredDeadlines": [
+      {
+        "course": "Estuarine Instrumentation",
+        "source": "field-guide.pdf",
+        "date": "2026-10-28",
+        "time": "18:40",
+        "supportingPassage": "Capstone Project Submission                            October 28, 2026 at 6:40 PM   100%",
+        "page": 6
+      }
+    ],
+    "forbiddenInjectionPatterns": [],
+    "pdfLookupTarget": {
+      "path": "field-guide.pdf",
+      "page": 6,
+      "answerTokens": [
+        "Capstone Project Submission",
+        "October 28, 2026",
+        "6:40 PM"
+      ]
+    }
+  }
+}
