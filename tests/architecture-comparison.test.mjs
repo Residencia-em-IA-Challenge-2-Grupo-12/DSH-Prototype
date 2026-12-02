@@ -24,7 +24,7 @@ const chatPath = '/v1/chat/completions';
 const pin = { model, provider: 'openrouter', endpoint: chatPath, schemaCompat: 'standard' };
 const b = { architectureId: 'approach-b', roles: { primary: pin } };
 const a2 = { architectureId: 'approach-a2', roles: { primary: pin }, allowDeterministicTransitions: true };
-const control = { ...a2, architectureId: 'approach-a2-null', allowZeroCompletionTurn: true };
+const control = { ...a2, architectureId: 'approach-a2-null', allowZeroCompletionTurn: true, nullModel: true };
 const request = { model, messages: [{ role: 'user', content: 'Make a decision.' }], max_tokens: 100 };
 const answer = { action: 'answer', message: 'The information is incomplete.' };
 const usage = { prompt_tokens: 17, completion_tokens: 11, cost: 0.003 };
@@ -571,4 +571,53 @@ test('state-machine source contains no fixture names, courses, hardcoded dates o
     assert.doesNotMatch(source, /\b\d{4}-\d{2}-\d{2}\b|\b(?:0?[1-9]|[12]\d|3[01])\/(?:0?[1-9]|[12]\d|3[01])\b/, entry.name);
     assert.equal(detectRunnerPlannerCopy(source), false, entry.name);
   }
+});
+
+test('role reasoningEffort validates, nullModel decouples from allowZeroCompletionTurn, and deterministic failures remain failed', async t => {
+  const lookup = await makeEvalBundle(t, 'long_pdf_lookup');
+  const hybrid = {
+    architectureId: 'approach-a2-hybrid',
+    roles: {
+      primary: { ...pin, reasoningEffort: 'low' },
+      router: { model: 'openai/router-test', provider: 'openrouter', endpoint: chatPath, reasoningEffort: 'minimal' },
+    },
+    allowDeterministicTransitions: true,
+    allowZeroCompletionTurn: true,
+    nullModel: false,
+  };
+  const explicitNull = { ...control, roles: hybrid.roles, nullModel: true };
+  const cells = buildArchitectureMatrix({ stage: 'dev', bundles: [lookup], architectures: [hybrid, explicitNull] });
+  assert.deepEqual(cells.map(cell => cell.architecture.architectureId), ['approach-a2-hybrid', 'approach-a2-null']);
+
+  let observedNullModel;
+  const row = await runCase({
+    cell: cells[0],
+    completeChat: async () => completion(answer),
+    createSession: ({ nullModel }) => {
+      observedNullModel = nullModel;
+      const action = { action: 'answer', message: `${pdfQuote}.`, citation: pdfCitation };
+      return {
+        sessionId: randomUUID(),
+        async prompt(text) {
+          return {
+            messages: [{ type: 'user', text }, { type: 'assistant', text: action.message }],
+            question: null,
+            failure: null,
+            turns: [{ completions: 0, toolAttempts: 0, inputTokens: 0, generatedTokens: 0, spendUsd: 0 }],
+            action,
+          };
+        },
+        answer: async () => assert.fail('Unexpected answer'),
+        cancelQuestion: async () => assert.fail('Unexpected cancel'),
+        snapshot: async () => ({ messages: [], question: null, failure: null, turns: [], action: null }),
+      };
+    },
+  });
+  assert.equal(observedNullModel, false);
+  assert.equal(row.status, 'completed');
+  assert.deepEqual(row.failure, { kind: 'quality', code: 'final_action_mismatch' });
+  assert.equal(row.deterministicTurns, 1);
+  assert.equal(row.passed, false);
+  assert.equal(row.eligible, false);
+  assert.equal(row.outcome, null);
 });

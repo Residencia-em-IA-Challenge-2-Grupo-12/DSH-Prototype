@@ -152,7 +152,7 @@ export async function startArmSession({
           return response;
         }),
         model, schemaCompat, transport,
-        ...(architecture ? { architecture, nullModel: architecture.allowZeroCompletionTurn === true,
+        ...(architecture ? { architecture, nullModel: architecture.nullModel === true,
           authorizeDeterministicAction: meter?.authorizeDeterministicAction } : {}),
         async bridgeCall(method, args) {
           try { return { isError: false, result: await bridge.service.agent.call(method, { ...args, student }) }; }

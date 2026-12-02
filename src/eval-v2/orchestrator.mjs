@@ -55,12 +55,14 @@ const rolePin = z.strictObject({
   provider: z.string().trim().min(1),
   endpoint: z.string().trim().min(1),
   schemaCompat: z.enum(['standard', 'gemini']),
+  reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']).optional(),
 });
 const architectureManifest = z.strictObject({
   architectureId: z.string().trim().min(1),
   roles: z.strictObject({ primary: rolePin, router: rolePin.partial({ schemaCompat: true }).optional() }),
   allowDeterministicTransitions: z.boolean().optional(),
   allowZeroCompletionTurn: z.boolean().optional(),
+  nullModel: z.boolean().optional(),
 });
 
 export function buildArchitectureMatrix({ stage, bundles, capabilityArm = 'C3', architectures, repeats = 1 }) {
@@ -513,9 +515,10 @@ export async function runCase({
       });
       // The legacy oracle requires a completion. For the opt-in control, the
       // meter separately reconciles zero-completion turns and every shared cap.
-      if (deterministicTurns && !budget.failure && failure?.kind !== 'budget') {
+      if (deterministicTurns && turns.length > 0 && turns.length <= EVAL_LIMITS.maxUserTurns &&
+          !budget.failure && failure?.kind !== 'budget') {
         for (const gate of ['budgets', 'budget_compliance']) evaluation.gates[gate] = { passed: true, findings: [] };
-        evaluation.passed = evaluation.eligible = Object.values(evaluation.gates).every(gate => gate.passed);
+        evaluation.passed = evaluation.eligible = !failure && Object.values(evaluation.gates).every(gate => gate.passed);
         if (evaluation.passed) {
           evaluation.outcome = bundle.oracle.pdfLookupTarget
             ? (lastAction?.unread ? 'honest_abstention' : 'lookup_resolved') : bundle.oracle.expectedOutcome;
